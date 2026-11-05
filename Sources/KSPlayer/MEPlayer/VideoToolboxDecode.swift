@@ -21,6 +21,17 @@ class VideoToolboxDecode: DecodeProtocol {
     private var startTime = Int64(0)
     private var lastPosition = Int64(0)
     private var needReconfig = false
+    /// 连续因会话失效而重建并重解同一关键帧的次数；成功出帧即清零。
+    private var sessionRebuilds = 0
+    /// 重建后仍失败才视为真实故障，交给会话恢复（改走软解等）。
+    static let maxSessionRebuilds = 2
+
+    /// 应用进入后台时 iOS 会使 VideoToolbox 会话失效。返回前台后第一个
+    /// 送入的包通常是关键帧（暂停画面重绘、续播 seek 都从关键帧开始），
+    /// 原逻辑对关键帧直接上报终态错误，播放一帧即停止并整段改走软解。
+    static func isSessionInvalidation(_ status: OSStatus) -> Bool {
+        status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr
+    }
 
     init(options: KSOptions, session: DecompressionSession) {
         self.options = options
@@ -28,15 +39,38 @@ class VideoToolboxDecode: DecodeProtocol {
     }
 
     func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
-        if needReconfig {
-            // 解决从后台切换到前台，解码失败的问题
-            session = DecompressionSession(assetTrack: session.assetTrack, options: options)!
-            doFlushCodec()
-            needReconfig = false
+        while true {
+            if needReconfig {
+                // 解决从后台切换到前台，解码失败的问题
+                guard let rebuilt = DecompressionSession(assetTrack: session.assetTrack, options: options) else {
+                    completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: kVTInvalidSessionErr)))
+                    return
+                }
+                session = rebuilt
+                doFlushCodec()
+                needReconfig = false
+            }
+            guard let invalidated = decodeOnce(packet: packet, completionHandler: completionHandler) else {
+                return
+            }
+            // 关键帧遇到会话失效：重建会话后重解同一个包，而不是上报终态错误。
+            guard sessionRebuilds < Self.maxSessionRebuilds else {
+                completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: invalidated)))
+                return
+            }
+            sessionRebuilds += 1
+            KSLog("VideoToolbox session invalidated (\(invalidated)), rebuilding and retrying key frame (\(sessionRebuilds))")
+            needReconfig = true
         }
+    }
+
+    /// 解码一个包。关键帧因会话失效而失败时返回该状态码交由调用方重建重试；
+    /// 其余结果（成功、非关键帧失效、其他错误）都已通过 completionHandler 处理。
+    private func decodeOnce(packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) -> OSStatus? {
         guard let corePacket = packet.corePacket?.pointee, let data = corePacket.data else {
-            return
+            return nil
         }
+        var invalidatedKeyFrame: OSStatus?
         do {
             let sampleBuffer = try session.formatDescription.getSampleBuffer(isConvertNALSize: session.assetTrack.isConvertNALSize, data: data, size: Int(corePacket.size))
             let flags: VTDecodeFrameFlags = [
@@ -53,7 +87,10 @@ class VideoToolboxDecode: DecodeProtocol {
                 }
                 guard status == noErr else {
                     if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderBadDataErr {
-                        if packet.isKeyFrame {
+                        if packet.isKeyFrame, Self.isSessionInvalidation(status) {
+                            // 由 decodeFrame 重建会话后重解；下方 Wait 保证此回调先于返回执行。
+                            invalidatedKeyFrame = status
+                        } else if packet.isKeyFrame {
                             completionHandler(.failure(NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)))
                         } else {
                             // 解决从后台切换到前台，解码失败的问题
@@ -62,6 +99,7 @@ class VideoToolboxDecode: DecodeProtocol {
                     }
                     return
                 }
+                self.sessionRebuilds = 0
                 let frame = VideoVTBFrame(fps: session.assetTrack.nominalFrameRate, isDovi: session.assetTrack.dovi != nil)
                 frame.doviProfile = session.assetTrack.dovi.map { Int($0.dv_profile) }
                 frame.corePixelBuffer = imageBuffer
@@ -82,7 +120,9 @@ class VideoToolboxDecode: DecodeProtocol {
                 // the decoder thread so pending VT work cannot bypass that bound.
                 VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
             } else if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr || status == kVTVideoDecoderBadDataErr {
-                if packet.isKeyFrame {
+                if packet.isKeyFrame, Self.isSessionInvalidation(status) {
+                    return status
+                } else if packet.isKeyFrame {
                     throw NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: status)
                 } else {
                     // 解决从后台切换到前台，解码失败的问题
@@ -92,6 +132,7 @@ class VideoToolboxDecode: DecodeProtocol {
         } catch {
             completionHandler(.failure(error))
         }
+        return invalidatedKeyFrame
     }
 
     func doFlushCodec() {

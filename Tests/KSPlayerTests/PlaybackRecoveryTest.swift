@@ -1,6 +1,9 @@
 @testable import KSPlayer
 import FFmpegKit
 import Libavutil
+#if canImport(VideoToolbox)
+import VideoToolbox
+#endif
 import XCTest
 
 final class PlaybackRecoveryTest: XCTestCase {
@@ -48,6 +51,17 @@ final class PlaybackRecoveryTest: XCTestCase {
         XCTAssertNil(recovery.next(error: NSError(errorCode: .formatOpenInput, avErrorCode: Int32(swift_AVERROR_HTTP_UNAUTHORIZED)),
                                    streaming: true, hardware: true))
     }
+
+    #if canImport(VideoToolbox)
+    func testBackgroundSessionInvalidationIsRebuiltNotReported() {
+        // 返回前台后关键帧遇到的会话失效应重建重试，坏数据仍是真实故障。
+        XCTAssertTrue(VideoToolboxDecode.isSessionInvalidation(kVTInvalidSessionErr))
+        XCTAssertTrue(VideoToolboxDecode.isSessionInvalidation(kVTVideoDecoderMalfunctionErr))
+        XCTAssertFalse(VideoToolboxDecode.isSessionInvalidation(kVTVideoDecoderBadDataErr))
+        XCTAssertFalse(VideoToolboxDecode.isSessionInvalidation(noErr))
+        XCTAssertGreaterThan(VideoToolboxDecode.maxSessionRebuilds, 0)
+    }
+    #endif
 
     func testCorruptFramesDoNotConsumeHardwareRecovery() {
         var recovery = PlaybackRecovery()

@@ -248,8 +248,10 @@ class FFmpegDecode: DecodeProtocol {
         packet: Packet,
         context: UnsafeMutablePointer<AVCodecContext>
     ) -> Bool {
+        // 解码失败返回 AVERROR_UNKNOWN；失败帧随后在后处理阶段以
+        // AVERROR_EXTERNAL（No frame decoded）返回，两者都属于同一次会话失效。
         guard packet.assetTrack.mediaType == .video,
-              result == AVError.unknown.code,
+              result == AVError.unknown.code || result == AVError.external.code,
               Self.isVideoToolboxContext(context),
               hardwareSessionResets < Self.maxHardwareSessionResets
         else { return false }
