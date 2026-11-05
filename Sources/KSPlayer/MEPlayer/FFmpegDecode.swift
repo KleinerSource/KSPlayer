@@ -18,6 +18,16 @@ class FFmpegDecode: DecodeProtocol {
     private let frameChange: FrameChange
     private let filter: MEFilter
     private let seekByBytes: Bool
+    /// 连续因 VideoToolbox 会话失效而容忍的解码错误次数；成功出帧即清零。
+    private var hardwareSessionResets = 0
+    /// FFmpeg 每次失败只标记重建，后续非关键帧在新会话上可能仍缺参考帧；
+    /// 留出几包余量等到下一个可解码的帧，超过后仍按真实故障上报。
+    static let maxHardwareSessionResets = 8
+
+    static func isVideoToolboxContext(_ context: UnsafeMutablePointer<AVCodecContext>) -> Bool {
+        context.pointee.hw_device_ctx != nil || context.pointee.pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX
+    }
+
     required init(assetTrack: FFmpegAssetTrack, options: KSOptions) {
         self.options = options
         seekByBytes = assetTrack.seekByBytes
@@ -47,6 +57,10 @@ class FFmpegDecode: DecodeProtocol {
         if sendResult < 0, !retryPacket, sendResult != AVError.eof.code {
             if packet.assetTrack.mediaType == .video, sendResult == AVError.invalidData.code {
                 KSLog("Skipping invalid video packet: \(AVError.invalidData)")
+                return
+            }
+            // send_packet 会立即解码已缓冲的帧，会话失效的错误也可能在这里返回。
+            if tolerateHardwareSessionReset(result: sendResult, packet: packet, context: codecContext) {
                 return
             }
             completionHandler(.failure(NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: sendResult)))
@@ -79,6 +93,7 @@ class FFmpegDecode: DecodeProtocol {
             updateDecoder(assetTrack: packet.assetTrack, context: codecContext)
             if result == 0, let inputFrame = coreFrame {
                 receivedFrame = true
+                hardwareSessionResets = 0
                 if packet.assetTrack.mediaType == .video {
                     if inputFrame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
                         packet.assetTrack.actualDecoder = "VideoToolbox (FFmpeg)"
@@ -214,11 +229,33 @@ class FFmpegDecode: DecodeProtocol {
                     if packet.assetTrack.mediaType == .video, result == AVError.invalidData.code {
                         break
                     }
+                    if tolerateHardwareSessionReset(result: result, packet: packet, context: codecContext) {
+                        break
+                    }
                     completionHandler(.failure(error))
                     break
                 }
             }
         }
+    }
+
+    /// 应用进入后台时 iOS 会使 VideoToolbox 会话失效（kVTInvalidSessionErr）。
+    /// FFmpeg 的 videotoolbox hwaccel 对此返回 AVERROR_UNKNOWN 并标记
+    /// reconfig_needed，在下一帧重建会话。把这一次错误当作终态，会让返回
+    /// 前台后的续播在一帧后停止；容忍连续若干次，之后仍交给会话恢复。
+    private func tolerateHardwareSessionReset(
+        result: Int32,
+        packet: Packet,
+        context: UnsafeMutablePointer<AVCodecContext>
+    ) -> Bool {
+        guard packet.assetTrack.mediaType == .video,
+              result == AVError.unknown.code,
+              Self.isVideoToolboxContext(context),
+              hardwareSessionResets < Self.maxHardwareSessionResets
+        else { return false }
+        hardwareSessionResets += 1
+        KSLog("VideoToolbox session reset after decode error, retrying on next packet (\(hardwareSessionResets))")
+        return true
     }
 
     private func updateDecoder(assetTrack: FFmpegAssetTrack, context: UnsafeMutablePointer<AVCodecContext>) {
@@ -235,6 +272,7 @@ class FFmpegDecode: DecodeProtocol {
 
     func doFlushCodec() {
         bestEffortTimestamp = Int64(0)
+        hardwareSessionResets = 0
         // seek之后要清空下，不然解码可能还会有缓存，导致返回的数据是之前seek的。
         avcodec_flush_buffers(codecContext)
     }
