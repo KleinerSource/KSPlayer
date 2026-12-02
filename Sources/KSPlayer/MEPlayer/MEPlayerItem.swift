@@ -54,6 +54,7 @@ public final class MEPlayerItem: Sendable {
     private var readOperation: BlockOperation?
     private var closeOperation: BlockOperation?
     private var seekingCompletionHandler: ((Bool) -> Void)?
+    private var seekGeneration = UInt64(0)
     // 没有音频数据可以渲染
     private var isAudioStalled = true
     private var audioClock = KSClock()
@@ -542,11 +543,12 @@ extension MEPlayerItem {
             while state == .paused {
                 condition.wait()
             }
+            let seekToTime = state == .seeking ? seekTime : nil
+            let generation = seekGeneration
             condition.unlock()
-            if state == .seeking {
-                let seekToTime = seekTime
+            if let seekToTime {
                 let time = mainClock().time
-                var increase = Int64(seekTime + startTime.seconds - time.seconds)
+                var increase = Int64(seekToTime + startTime.seconds - time.seconds)
                 var seekFlags = options.seekFlags
                 let timeStamp: Int64
                 if seekByBytes {
@@ -587,27 +589,28 @@ extension MEPlayerItem {
                     result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
                 }
                 KSLog("seek to \(seekToTime) spend Time: \(CACurrentMediaTime() - seekStartTime)")
-                if state == .closed {
-                    break
-                }
-                if seekToTime != seekTime {
+                condition.lock()
+                guard state == .seeking, generation == seekGeneration else {
+                    condition.unlock()
                     continue
                 }
                 isSeek = true
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
                 audioClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
                 videoClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
-                // Publish the resumed state while holding the same condition
-                // used by pause/seek. A reader blocked by the buffer limit must
-                // observe this transition and be woken after every seek.
-                condition.lock()
+                // 在同一把锁下提交当前定位，旧请求不能覆盖更新的 seek。
+                // 回调必须先取出再清空，允许调用方在回调内立即再次定位。
+                let completion = seekingCompletionHandler
+                seekingCompletionHandler = nil
                 state = .reading
                 condition.broadcast()
                 condition.unlock()
                 DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.seekingCompletionHandler?(result >= 0)
-                    self.seekingCompletionHandler = nil
+                    guard let self else { completion?(false); return }
+                    self.condition.lock()
+                    let isCurrent = generation == self.seekGeneration
+                    self.condition.unlock()
+                    completion?(isCurrent && result >= 0)
                 }
             } else if state == .reading {
                 // Check on the reader itself: a busy main run loop must not let
@@ -789,8 +792,14 @@ extension MEPlayerItem: MediaPlayback {
         condition.lock()
         guard state != .closed else { condition.unlock(); return }
         state = .closed
+        seekGeneration &+= 1
+        let completion = seekingCompletionHandler
+        seekingCompletionHandler = nil
         condition.broadcast()
         condition.unlock()
+        if let completion {
+            DispatchQueue.main.async { completion(false) }
+        }
         av_packet_free(&outputPacket)
         stopRecord()
         // 故意循环引用。等结束了。才释放
@@ -837,28 +846,28 @@ extension MEPlayerItem: MediaPlayback {
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
         condition.lock()
-        if state == .reading || state == .paused {
-            seekTime = time
-            state = .seeking
-            seekingCompletionHandler = completion
-            condition.broadcast()
-            condition.unlock()
-            allPlayerItemTracks.forEach { $0.seek(time: time) }
-        } else if state == .finished {
-            seekTime = time
-            state = .seeking
-            seekingCompletionHandler = completion
-            condition.unlock()
-            read()
-        } else if state == .seeking {
-            seekTime = time
-            seekingCompletionHandler = completion
-            condition.unlock()
-        } else {
+        guard state == .reading || state == .paused || state == .finished || state == .seeking else {
             condition.unlock()
             completion(false)
+            return
+        }
+        let restartReader = state == .finished
+        let previousCompletion = seekingCompletionHandler
+        seekGeneration &+= 1
+        seekTime = time
+        seekingCompletionHandler = completion
+        // 先清理旧解码队列，再发布 seeking；否则读取线程可能已经读入新
+        // 关键帧，而调用线程迟到的 flush 又将其删除，留下音频继续的视频停帧。
+        if state == .reading || state == .paused {
+            allPlayerItemTracks.forEach { $0.seek(time: time) }
         }
         isAudioStalled = audioTrack == nil
+        state = .seeking
+        condition.broadcast()
+        condition.unlock()
+        if restartReader { read() }
+        // 被更新定位替换的请求也必须结束，不能挂起到上层超时后再恢复播放。
+        previousCompletion?(false)
     }
 }
 
