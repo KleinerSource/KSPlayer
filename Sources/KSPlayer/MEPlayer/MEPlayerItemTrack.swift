@@ -212,7 +212,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         super.init(mediaType: mediaType, frameCapacity: frameCapacity, options: options)
         operationQueue.name = "KSPlayer_" + mediaType.rawValue
         operationQueue.maxConcurrentOperationCount = 1
-        operationQueue.qualityOfService = .userInteractive
+        operationQueue.qualityOfService = .userInitiated
     }
 
     override func putPacket(packet: Packet) {
@@ -232,8 +232,8 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
             Thread.current.stackSize = KSOptions.stackSize
             self.decodeThread()
         }
-        decodeOperation.queuePriority = .veryHigh
-        decodeOperation.qualityOfService = .userInteractive
+        decodeOperation.queuePriority = .high
+        decodeOperation.qualityOfService = .userInitiated
         operationQueue.addOperation(decodeOperation)
     }
 

@@ -151,7 +151,10 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
-    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+    private var lastNowPlayingRate: Float?
+    private var lastNowPlayingState: Bool?
+
+    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
         guard let self, self.player.isReadyToPlay else {
             return
         }
@@ -160,8 +163,10 @@ open class KSPlayerLayer: NSObject {
             // 一个兜底保护，正常不能走到这里
             self.state = .bufferFinished
         }
-        if self.player.isPlaying {
-            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = self.player.currentPlaybackTime
+        let isPlaying = self.player.isPlaying
+        let currentRate = isPlaying ? self.player.playbackRate : 0
+        if self.lastNowPlayingState != isPlaying || self.lastNowPlayingRate != currentRate {
+            self.syncNowPlayingPlaybackState(isPlaying: isPlaying)
         }
     }
 
@@ -279,6 +284,7 @@ open class KSPlayerLayer: NSObject {
         }
         state = player.loadState == .playable ? .bufferFinished : .buffering
         MPNowPlayingInfoCenter.default().playbackState = .playing
+        syncNowPlayingPlaybackState(isPlaying: true)
         if #available(tvOS 14.0, *) {
             KSPictureInPictureController.mute()
         }
@@ -290,6 +296,7 @@ open class KSPlayerLayer: NSObject {
         timer.fireDate = Date.distantFuture
         state = .paused
         MPNowPlayingInfoCenter.default().playbackState = .paused
+        syncNowPlayingPlaybackState(isPlaying: false)
         runOnMainThread {
             UIApplication.shared.isIdleTimerDisabled = false
         }
@@ -305,6 +312,8 @@ open class KSPlayerLayer: NSObject {
         shouldSeekTo = 0
         player.playbackRate = 1
         player.playbackVolume = 1
+        lastNowPlayingRate = nil
+        lastNowPlayingState = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         runOnMainThread {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -375,8 +384,12 @@ open class KSPlayerLayer: NSObject {
         if player.isReadyToPlay, player.seekable {
             player.seek(time: time) { [weak self] finished in
                 guard let self else { return }
-                if finished, autoPlay {
-                    self.play()
+                if finished {
+                    if autoPlay {
+                        self.play()
+                    } else {
+                        self.syncNowPlayingPlaybackState()
+                    }
                 }
                 completion(finished)
             }
@@ -613,6 +626,18 @@ extension KSPlayerLayer {
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyAvailableLanguageOptions] = langs
         MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyCurrentLanguageOptions] = current
+        syncNowPlayingPlaybackState()
+    }
+
+    private func syncNowPlayingPlaybackState(isPlaying: Bool? = nil) {
+        let playing = isPlaying ?? player.isPlaying
+        let rate = playing ? player.playbackRate : 0
+        lastNowPlayingState = playing
+        lastNowPlayingRate = rate
+        guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentPlaybackTime
+        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     private func nextPlayer() {
@@ -697,6 +722,7 @@ extension KSPlayerLayer {
                 return .commandFailed
             }
             self.player.playbackRate = event.playbackRate
+            self.syncNowPlayingPlaybackState()
             return .success
         }
         remoteCommand.skipForwardCommand.preferredIntervals = [15]

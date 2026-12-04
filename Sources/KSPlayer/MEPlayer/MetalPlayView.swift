@@ -42,15 +42,18 @@ public final class MetalPlayView: UIView, VideoOutput {
         }
     }
 
+    private var hasConfiguredFrameRate = false
     private var fps = Float(60) {
         didSet {
-            if fps != oldValue {
+            if !hasConfiguredFrameRate || fps != oldValue {
+                hasConfiguredFrameRate = true
                 if KSOptions.preferredFrame {
-                    let preferredFramesPerSecond = ceil(fps)
+                    let preferredFramesPerSecond = max(1, ceil(fps))
+                    let maxFramesPerSecond = preferredFramesPerSecond <= 30 ? 2 * preferredFramesPerSecond : min(60, preferredFramesPerSecond)
                     if #available(iOS 15.0, tvOS 15.0, macOS 14.0, *) {
-                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: preferredFramesPerSecond, maximum: 2 * preferredFramesPerSecond, __preferred: preferredFramesPerSecond)
+                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: preferredFramesPerSecond, maximum: maxFramesPerSecond, __preferred: preferredFramesPerSecond)
                     } else {
-                        displayLink.preferredFramesPerSecond = Int(preferredFramesPerSecond) << 1
+                        displayLink.preferredFramesPerSecond = Int(maxFramesPerSecond)
                     }
                 }
                 options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription)
@@ -96,9 +99,10 @@ public final class MetalPlayView: UIView, VideoOutput {
         subtitleLayer.masksToBounds = true
         subtitleLayer.zPosition = 1
         backingLayer?.addSublayer(subtitleLayer)
-        subtitleTimer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+        subtitleTimer = .scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             self?.updateImageSubtitles()
         }
+        subtitleTimer?.fireDate = Date.distantFuture
         metalView.isHidden = true
         //        displayLink = CADisplayLink(block: renderFrame)
         displayLink = CADisplayLink(target: self, selector: #selector(renderFrame))
@@ -109,10 +113,12 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func play() {
         displayLink.isPaused = false
+        subtitleTimer?.fireDate = Date()
     }
 
     public func pause() {
         displayLink.isPaused = true
+        subtitleTimer?.fireDate = Date.distantFuture
     }
 
     @available(*, unavailable)
@@ -201,7 +207,9 @@ public final class MetalPlayView: UIView, VideoOutput {
     private var subtitleBounds = CGRect.zero
     func updateImageSubtitles() {
         guard let snapshot = imageSubtitleProvider?() else {
-            clearSubtitles()
+            if !imageSubtitleParts.isEmpty || !displayedSubtitleIDs.isEmpty {
+                clearSubtitles()
+            }
             return
         }
         // search 会消费队列；没有新字幕时，继续显示仍在有效期内的位图。
@@ -401,7 +409,19 @@ class MetalView: UIView {
 
     func draw(frame: VideoVTBFrame, pixelBuffer: PixelBufferProtocol, display: DisplayEnum, size: CGSize,
               processColor: Bool, hdrOutput: Bool) {
-        metalLayer.drawableSize = size
+        var targetSize = size
+        #if canImport(UIKit)
+        let scale = window?.screen.scale ?? contentScaleFactor
+        if bounds.width > 0, bounds.height > 0, scale > 0, size.width > 0, size.height > 0 {
+            let maxPixelW = bounds.width * scale
+            let maxPixelH = bounds.height * scale
+            if size.width > maxPixelW || size.height > maxPixelH {
+                let ratio = min(maxPixelW / size.width, maxPixelH / size.height)
+                targetSize = CGSize(width: max(1, floor(size.width * ratio)), height: max(1, floor(size.height * ratio)))
+            }
+        }
+        #endif
+        metalLayer.drawableSize = targetSize
         metalLayer.pixelFormat = processColor ? (hdrOutput ? .bgr10a2Unorm : .bgra8Unorm) : KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
         let colorspace: CGColorSpace?
         if processColor {

@@ -11,6 +11,28 @@ import Libavcodec
 import Libavfilter
 import Libavformat
 import Libavutil
+import os
+
+private final class UnfairClockLock: @unchecked Sendable {
+    private let lockPtr: UnsafeMutablePointer<os_unfair_lock_s>
+
+    init() {
+        lockPtr = .allocate(capacity: 1)
+        lockPtr.initialize(to: os_unfair_lock_s())
+    }
+
+    deinit {
+        lockPtr.deinitialize(count: 1)
+        lockPtr.deallocate()
+    }
+
+    @inline(__always)
+    func withLock<T>(_ body: () -> T) -> T {
+        os_unfair_lock_lock(lockPtr)
+        defer { os_unfair_lock_unlock(lockPtr) }
+        return body()
+    }
+}
 
 public final class MEPlayerItem: Sendable {
     private let url: URL
@@ -57,7 +79,12 @@ public final class MEPlayerItem: Sendable {
     private var seekGeneration = UInt64(0)
     // 没有音频数据可以渲染
     private var isAudioStalled = true
-    private var audioClock = KSClock()
+    private let audioClockLock = UnfairClockLock()
+    private var _audioClock = KSClock()
+    private var audioClock: KSClock {
+        get { audioClockLock.withLock { _audioClock } }
+        set { audioClockLock.withLock { _audioClock = newValue } }
+    }
     private var videoClock = KSClock()
     private var isFirst = true
     private var isSeek = false
@@ -118,7 +145,7 @@ public final class MEPlayerItem: Sendable {
         }
     }
 
-    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
         self?.codecDidChangeCapacity()
     }
 
@@ -139,26 +166,34 @@ public final class MEPlayerItem: Sendable {
             guard let format else {
                 return
             }
-            var log = String(cString: format)
-            let arguments: CVaListPointer? = args
-            if let arguments {
-                log = NSString(format: log, arguments: arguments) as String
-            }
-            if let ptr, let avclass = ptr.assumingMemoryBound(to: UnsafePointer<AVClass>?.self).pointee {
+            let avclass = ptr?.assumingMemoryBound(to: UnsafePointer<AVClass>?.self).pointee
+            let isFilter = avclass == avfilter_get_class()
+            if let avclass {
                 // Protocol debug/trace dumps include raw RTMP AMF strings and
                 // RTSP header bytes, which cannot be safely redacted afterward.
                 if level > LogLevel.warning.rawValue,
                    avclass.pointee.category != AV_CLASS_CATEGORY_DECODER,
                    avclass.pointee.category != AV_CLASS_CATEGORY_FILTER
                 { return }
-                if avclass == avfilter_get_class() {
-                    let context = ptr.assumingMemoryBound(to: AVFilterContext.self).pointee
-                    if let opaque = context.graph?.pointee.opaque {
-                        let options = Unmanaged<KSOptions>.fromOpaque(opaque).takeUnretainedValue()
-                        options.filter(log: log)
-                    }
+            } else if level > LogLevel.warning.rawValue {
+                return
+            }
+            // 先过滤日志级别再做 NSString(format:)，避免每帧/每包无条件格式化调试日志。
+            if !isFilter, level > KSOptions.logLevel.rawValue, level > LogLevel.error.rawValue {
+                return
+            }
+            var log = String(cString: format)
+            let arguments: CVaListPointer? = args
+            if let arguments {
+                log = NSString(format: log, arguments: arguments) as String
+            }
+            if isFilter, let ptr {
+                let context = ptr.assumingMemoryBound(to: AVFilterContext.self).pointee
+                if let opaque = context.graph?.pointee.opaque {
+                    let options = Unmanaged<KSOptions>.fromOpaque(opaque).takeUnretainedValue()
+                    options.filter(log: log)
                 }
-            } else if level > LogLevel.warning.rawValue { return }
+            }
             // 找不到解码器
             if log.hasPrefix("parser not found for codec") {
                 KSLog(level: .error, log)
@@ -175,7 +210,7 @@ public final class MEPlayerItem: Sendable {
         timer.fireDate = Date.distantFuture
         operationQueue.name = "KSPlayer_" + String(describing: self).components(separatedBy: ".").last!
         operationQueue.maxConcurrentOperationCount = 1
-        operationQueue.qualityOfService = .userInteractive
+        operationQueue.qualityOfService = .utility
         _ = MEPlayerItem.onceInitial
     }
 
@@ -517,8 +552,8 @@ extension MEPlayerItem {
             Thread.current.stackSize = KSOptions.stackSize
             self.readThread()
         }
-        readOperation?.queuePriority = .veryHigh
-        readOperation?.qualityOfService = .userInteractive
+        readOperation?.queuePriority = .normal
+        readOperation?.qualityOfService = .utility
         if let readOperation {
             operationQueue.addOperation(readOperation)
         }
@@ -617,7 +652,7 @@ extension MEPlayerItem {
                 // high-bitrate 4K input outgrow the time-based capacity timer.
                 if packetBufferSize >= max(1, options.maxBufferSize) {
                     condition.lock()
-                    _ = condition.wait(until: Date(timeIntervalSinceNow: 0.02))
+                    _ = condition.wait(until: Date(timeIntervalSinceNow: 0.15))
                     condition.unlock()
                     continue
                 }
@@ -778,8 +813,8 @@ extension MEPlayerItem: MediaPlayback {
             Thread.current.stackSize = KSOptions.stackSize
             self.openThread()
         }
-        openOperation?.queuePriority = .veryHigh
-        openOperation?.qualityOfService = .userInteractive
+        openOperation?.queuePriority = .high
+        openOperation?.qualityOfService = .userInitiated
         if let openOperation {
             operationQueue.addOperation(openOperation)
         }
@@ -1004,11 +1039,9 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
     }
 
     public func setAudio(time: CMTime, position: Int64) {
-//        print("[audio] setAudio: \(time.seconds)")
-        // 切换到主线程的话，那播放起来会更顺滑
-        runOnMainThread {
-            self.audioClock.time = time
-            self.audioClock.position = position
+        audioClockLock.withLock {
+            _audioClock.time = time
+            _audioClock.position = position
         }
     }
 

@@ -127,7 +127,9 @@ public class AudioEnginePlayer: AudioOutput {
             timePitch.rate
         }
         set {
-            timePitch.rate = min(32, max(1 / 32, newValue))
+            let clamped = min(32, max(1 / 32, newValue))
+            timePitch.rate = clamped
+            timePitch.bypass = abs(clamped - 1.0) < 0.001
         }
     }
 
@@ -150,6 +152,7 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public required init() {
+        timePitch.bypass = true
         engine.attach(timePitch)
         if let audioUnit = engine.outputNode.audioUnit {
             addRenderNotify(audioUnit: audioUnit)
