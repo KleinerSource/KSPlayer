@@ -154,7 +154,7 @@ open class KSPlayerLayer: NSObject {
     private var lastNowPlayingRate: Float?
     private var lastNowPlayingState: Bool?
 
-    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
         guard let self, self.player.isReadyToPlay else {
             return
         }

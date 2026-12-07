@@ -129,7 +129,7 @@ public class AudioEnginePlayer: AudioOutput {
         set {
             let clamped = min(32, max(1 / 32, newValue))
             timePitch.rate = clamped
-            timePitch.bypass = abs(clamped - 1.0) < 0.001
+            timePitch.bypass = (sourceNodeAudioFormat?.channelCount ?? 2) <= 2 && abs(clamped - 1.0) < 0.001
         }
     }
 
@@ -152,8 +152,8 @@ public class AudioEnginePlayer: AudioOutput {
     }
 
     public required init() {
-        timePitch.bypass = true
         engine.attach(timePitch)
+        timePitch.bypass = abs(timePitch.rate - 1.0) < 0.001
         if let audioUnit = engine.outputNode.audioUnit {
             addRenderNotify(audioUnit: audioUnit)
         }
@@ -199,6 +199,7 @@ public class AudioEnginePlayer: AudioOutput {
         // 一定要传入format，这样多音轨音响才不会有问题。
         engine.connect(nodes: nodes, format: audioFormat)
         engine.prepare()
+        timePitch.bypass = audioFormat.channelCount <= 2 && abs(timePitch.rate - 1.0) < 0.001
         if isRunning {
             try? engine.start()
             // 从多声道切换到2声道马上调用start会不生效。需要异步主线程才可以

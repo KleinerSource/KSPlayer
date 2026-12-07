@@ -47,11 +47,11 @@ public final class MetalPlayView: UIView, VideoOutput {
         didSet {
             if !hasConfiguredFrameRate || fps != oldValue {
                 hasConfiguredFrameRate = true
-                if KSOptions.preferredFrame {
-                    let preferredFramesPerSecond = max(1, ceil(fps))
-                    let maxFramesPerSecond = preferredFramesPerSecond <= 30 ? 2 * preferredFramesPerSecond : min(60, preferredFramesPerSecond)
+                if KSOptions.preferredFrame, fps.isFinite, fps > 0 {
+                    let clampedFps = min(120, max(15, ceil(fps)))
+                    let maxFramesPerSecond = clampedFps <= 30 ? 2 * clampedFps : min(120, max(60, clampedFps))
                     if #available(iOS 15.0, tvOS 15.0, macOS 14.0, *) {
-                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: preferredFramesPerSecond, maximum: maxFramesPerSecond, __preferred: preferredFramesPerSecond)
+                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: clampedFps, maximum: maxFramesPerSecond, __preferred: clampedFps)
                     } else {
                         displayLink.preferredFramesPerSecond = Int(maxFramesPerSecond)
                     }

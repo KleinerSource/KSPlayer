@@ -145,7 +145,7 @@ public final class MEPlayerItem: Sendable {
         }
     }
 
-    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+    private lazy var timer: Timer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
         self?.codecDidChangeCapacity()
     }
 
@@ -210,7 +210,7 @@ public final class MEPlayerItem: Sendable {
         timer.fireDate = Date.distantFuture
         operationQueue.name = "KSPlayer_" + String(describing: self).components(separatedBy: ".").last!
         operationQueue.maxConcurrentOperationCount = 1
-        operationQueue.qualityOfService = .utility
+        operationQueue.qualityOfService = .userInitiated
         _ = MEPlayerItem.onceInitial
     }
 
@@ -552,8 +552,8 @@ extension MEPlayerItem {
             Thread.current.stackSize = KSOptions.stackSize
             self.readThread()
         }
-        readOperation?.queuePriority = .normal
-        readOperation?.qualityOfService = .utility
+        readOperation?.queuePriority = .high
+        readOperation?.qualityOfService = .userInitiated
         if let readOperation {
             operationQueue.addOperation(readOperation)
         }
@@ -652,7 +652,9 @@ extension MEPlayerItem {
                 // high-bitrate 4K input outgrow the time-based capacity timer.
                 if packetBufferSize >= max(1, options.maxBufferSize) {
                     condition.lock()
-                    _ = condition.wait(until: Date(timeIntervalSinceNow: 0.15))
+                    if state == .reading {
+                        _ = condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+                    }
                     condition.unlock()
                     continue
                 }
