@@ -320,6 +320,13 @@ protocol DecodeProtocol {
 }
 
 extension SyncPlayerItemTrack {
+    static func allowsDirectVideoToolbox(codecType: FourCharCode, formatName: String) -> Bool {
+        if formatName != "hls", codecType == kCMVideoCodecType_H264 || codecType == kCMVideoCodecType_HEVC {
+            return false
+        }
+        return true
+    }
+
     func makeDecode(assetTrack: FFmpegAssetTrack) -> DecodeProtocol {
         autoreleasepool {
             if mediaType == .subtitle {
@@ -327,7 +334,7 @@ extension SyncPlayerItemTrack {
             } else {
                 if mediaType == .video, options.asynchronousDecompression, options.hardwareDecode,
                    assetTrack.dovi == nil,
-                   !(assetTrack.codecType == kCMVideoCodecType_H264 && options.formatName != "hls"),
+                   Self.allowsDirectVideoToolbox(codecType: assetTrack.codecType, formatName: options.formatName),
                    let session = DecompressionSession(assetTrack: assetTrack, options: options)
                 {
                     assetTrack.actualDecoder = "VideoToolbox"

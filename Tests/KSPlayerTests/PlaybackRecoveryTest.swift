@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreMedia
 @testable import KSPlayer
 import FFmpegKit
 import Libavutil
@@ -134,6 +135,33 @@ final class PlaybackRecoveryTest: XCTestCase {
         XCTAssertTrue(KSOptions.isStreamingURL(URL(string: "srt://example.invalid:9000?mode=caller&latency=100000")!))
         XCTAssertTrue(KSOptions.isStreamingURL(URL(string: "rtmp://example.invalid/live/key")!))
         XCTAssertFalse(KSOptions.isStreamingURL(URL(string: "https://example.invalid/file.m3u8")!))
+    }
+
+    func testDirectVideoToolboxIsBlockedForNonHlsAvcAndHevc() {
+        XCTAssertFalse(SyncPlayerItemTrack<VideoVTBFrame>.allowsDirectVideoToolbox(
+            codecType: kCMVideoCodecType_H264,
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2"
+        ))
+        XCTAssertFalse(SyncPlayerItemTrack<VideoVTBFrame>.allowsDirectVideoToolbox(
+            codecType: kCMVideoCodecType_HEVC,
+            formatName: "mov,mp4,m4a,3gp,3g2,mj2"
+        ))
+        XCTAssertFalse(SyncPlayerItemTrack<VideoVTBFrame>.allowsDirectVideoToolbox(
+            codecType: kCMVideoCodecType_HEVC,
+            formatName: "matroska,webm"
+        ))
+        XCTAssertTrue(SyncPlayerItemTrack<VideoVTBFrame>.allowsDirectVideoToolbox(
+            codecType: kCMVideoCodecType_H264,
+            formatName: "hls"
+        ))
+        XCTAssertTrue(SyncPlayerItemTrack<VideoVTBFrame>.allowsDirectVideoToolbox(
+            codecType: kCMVideoCodecType_HEVC,
+            formatName: "hls"
+        ))
+        XCTAssertTrue(SyncPlayerItemTrack<VideoVTBFrame>.allowsDirectVideoToolbox(
+            codecType: kCMVideoCodecType_VP9,
+            formatName: "matroska,webm"
+        ))
     }
 
     func testQueuedRPUOwnsItsBytes() throws {
