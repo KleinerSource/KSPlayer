@@ -240,12 +240,18 @@ extension KSPlayerErrorCode: CustomStringConvertible {
             return "avformat_write_header fail"
         case .formatFindStreamInfo:
             return "avformat_find_stream_info return nil"
+        case .readFrame:
+            return "av_read_frame fail"
         case .codecContextCreate:
             return "avcodec_alloc_context3 return nil"
         case .codecContextSetParam:
             return "avcodec can't set parameters to context"
         case .codesContextOpen:
             return "codesContext can't Open"
+        case .codecVideoSendPacket:
+            return "avcodec can't send video packet"
+        case .codecAudioSendPacket:
+            return "avcodec can't send audio packet"
         case .codecVideoReceiveFrame:
             return "avcodec can't receive video frame"
         case .codecAudioReceiveFrame:

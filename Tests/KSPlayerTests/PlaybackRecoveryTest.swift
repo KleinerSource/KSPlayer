@@ -1,3 +1,4 @@
+import AVFoundation
 @testable import KSPlayer
 import FFmpegKit
 import Libavutil
@@ -76,6 +77,46 @@ final class PlaybackRecoveryTest: XCTestCase {
         var recovery = PlaybackRecovery()
         let error = NSError(errorCode: .codecVideoReceiveFrame, avErrorCode: -Int32(ECONNRESET))
         XCTAssertNil(recovery.next(error: error, streaming: true, hardware: true))
+    }
+
+    func testErrorCodeDescriptionsCoverReadFrameAndSendPacket() {
+        XCTAssertEqual(KSPlayerErrorCode.readFrame.description, "av_read_frame fail")
+        XCTAssertEqual(KSPlayerErrorCode.codecVideoSendPacket.description, "avcodec can't send video packet")
+        XCTAssertEqual(KSPlayerErrorCode.codecAudioSendPacket.description, "avcodec can't send audio packet")
+        XCTAssertNotEqual(KSPlayerErrorCode.readFrame.description, "unknown")
+    }
+
+    func testAudioInvalidDataToleranceIsBounded() {
+        XCTAssertTrue(FFmpegDecode.shouldSkipInvalidAudioPacket(
+            mediaType: .audio,
+            result: AVError.invalidData.code,
+            consecutiveCount: 0
+        ))
+        XCTAssertTrue(FFmpegDecode.shouldSkipInvalidAudioPacket(
+            mediaType: .audio,
+            result: AVError.invalidData.code,
+            consecutiveCount: FFmpegDecode.maxConsecutiveAudioInvalidData - 1
+        ))
+        XCTAssertFalse(FFmpegDecode.shouldSkipInvalidAudioPacket(
+            mediaType: .audio,
+            result: AVError.invalidData.code,
+            consecutiveCount: FFmpegDecode.maxConsecutiveAudioInvalidData
+        ))
+        XCTAssertFalse(FFmpegDecode.shouldSkipInvalidAudioPacket(
+            mediaType: .audio,
+            result: -Int32(EINVAL),
+            consecutiveCount: 0
+        ))
+        XCTAssertFalse(FFmpegDecode.shouldSkipInvalidAudioPacket(
+            mediaType: .audio,
+            result: -Int32(ENOMEM),
+            consecutiveCount: 0
+        ))
+        XCTAssertFalse(FFmpegDecode.shouldSkipInvalidAudioPacket(
+            mediaType: .video,
+            result: AVError.invalidData.code,
+            consecutiveCount: 0
+        ))
     }
 
     func testStreamingDefaultsPreserveExplicitTransportAndSRTParameters() {

@@ -20,9 +20,21 @@ class FFmpegDecode: DecodeProtocol {
     private let seekByBytes: Bool
     /// 连续因 VideoToolbox 会话失效而容忍的解码错误次数；成功出帧即清零。
     private var hardwareSessionResets = 0
+    /// 连续跳过的损坏音频包计数（如 seek 后的截断包）；成功出帧或 seek 后清零。
+    private var audioInvalidDataCount = 0
     /// FFmpeg 每次失败只标记重建，后续非关键帧在新会话上可能仍缺参考帧；
     /// 留出几包余量等到下一个可解码的帧，超过后仍按真实故障上报。
     static let maxHardwareSessionResets = 8
+    /// 音频流瞬态损坏包的连续容错上限，避免单个坏包直接中断整场播放。
+    static let maxConsecutiveAudioInvalidData = 16
+
+    static func shouldSkipInvalidAudioPacket(
+        mediaType: AVFoundation.AVMediaType,
+        result: Int32,
+        consecutiveCount: Int
+    ) -> Bool {
+        mediaType == .audio && result == AVError.invalidData.code && consecutiveCount < maxConsecutiveAudioInvalidData
+    }
 
     static func isVideoToolboxContext(_ context: UnsafeMutablePointer<AVCodecContext>) -> Bool {
         context.pointee.hw_device_ctx != nil || context.pointee.pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX
@@ -57,6 +69,9 @@ class FFmpegDecode: DecodeProtocol {
         if sendResult < 0, !retryPacket, sendResult != AVError.eof.code {
             if packet.assetTrack.mediaType == .video, sendResult == AVError.invalidData.code {
                 KSLog("Skipping invalid video packet: \(AVError.invalidData)")
+                return
+            }
+            if tolerateAudioInvalidData(result: sendResult, packet: packet) {
                 return
             }
             // send_packet 会立即解码已缓冲的帧，会话失效的错误也可能在这里返回。
@@ -94,6 +109,9 @@ class FFmpegDecode: DecodeProtocol {
             if result == 0, let inputFrame = coreFrame {
                 receivedFrame = true
                 hardwareSessionResets = 0
+                if packet.assetTrack.mediaType == .audio {
+                    audioInvalidDataCount = 0
+                }
                 if packet.assetTrack.mediaType == .video {
                     if inputFrame.pointee.format == AV_PIX_FMT_VIDEOTOOLBOX.rawValue {
                         packet.assetTrack.actualDecoder = "VideoToolbox (FFmpeg)"
@@ -212,7 +230,8 @@ class FFmpegDecode: DecodeProtocol {
                         updateDecoder(assetTrack: packet.assetTrack, context: codecContext)
                         if retryResult == 0 { continue }
                         if retryResult != AVError.tryAgain.code, retryResult != AVError.eof.code,
-                           !(packet.assetTrack.mediaType == .video && retryResult == AVError.invalidData.code)
+                           !(packet.assetTrack.mediaType == .video && retryResult == AVError.invalidData.code),
+                           !tolerateAudioInvalidData(result: retryResult, packet: packet)
                         {
                             completionHandler(.failure(NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: retryResult)))
                         }
@@ -221,12 +240,15 @@ class FFmpegDecode: DecodeProtocol {
                 } else {
                     // 与 SenPlayer 一致：本次已经收过有效帧时保留输出，下一包
                     // 再判断是否持续失败，不用随后一次收帧错误抹掉本次成功。
-                    if receivedFrame, packet.assetTrack.mediaType == .video { break }
+                    if receivedFrame { break }
                     let error = NSError(errorCode: packet.assetTrack.mediaType == .audio ? .codecAudioReceiveFrame : .codecVideoReceiveFrame, avErrorCode: result)
                     KSLog(error)
                     // seek 后参考帧尚未齐全或单个压缩包损坏时，继续等待后续视频包。
                     // 只跳过 INVALIDDATA；设备、内存及其他解码故障仍交给会话恢复。
                     if packet.assetTrack.mediaType == .video, result == AVError.invalidData.code {
+                        break
+                    }
+                    if tolerateAudioInvalidData(result: result, packet: packet) {
                         break
                     }
                     if tolerateHardwareSessionReset(result: result, packet: packet, context: codecContext) {
@@ -260,6 +282,17 @@ class FFmpegDecode: DecodeProtocol {
         return true
     }
 
+    private func tolerateAudioInvalidData(result: Int32, packet: Packet) -> Bool {
+        guard Self.shouldSkipInvalidAudioPacket(
+            mediaType: packet.assetTrack.mediaType,
+            result: result,
+            consecutiveCount: audioInvalidDataCount
+        ) else { return false }
+        audioInvalidDataCount += 1
+        KSLog("Skipping invalid audio packet (\(audioInvalidDataCount)): \(AVError.invalidData)")
+        return true
+    }
+
     private func updateDecoder(assetTrack: FFmpegAssetTrack, context: UnsafeMutablePointer<AVCodecContext>) {
         guard assetTrack.mediaType == .video else { return }
         if context.pointee.pix_fmt == AV_PIX_FMT_VIDEOTOOLBOX || context.pointee.hw_device_ctx != nil {
@@ -275,6 +308,7 @@ class FFmpegDecode: DecodeProtocol {
     func doFlushCodec() {
         bestEffortTimestamp = Int64(0)
         hardwareSessionResets = 0
+        audioInvalidDataCount = 0
         // seek之后要清空下，不然解码可能还会有缓存，导致返回的数据是之前seek的。
         avcodec_flush_buffers(codecContext)
     }
@@ -287,6 +321,7 @@ class FFmpegDecode: DecodeProtocol {
 
     func decode() {
         bestEffortTimestamp = Int64(0)
+        audioInvalidDataCount = 0
         if codecContext != nil {
             avcodec_flush_buffers(codecContext)
         }

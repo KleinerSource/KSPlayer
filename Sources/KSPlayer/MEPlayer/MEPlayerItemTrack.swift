@@ -185,6 +185,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private let operationQueue = OperationQueue()
     private var decodeOperation: BlockOperation!
+    private let flushLock = NSLock()
+    private var flushGeneration: UInt64 = 0
+    private var handledFlushGeneration: UInt64 = 0
     // 无缝播放使用的PacketQueue
     private var loopPacketQueue: CircularBuffer<Packet>?
     var packetQueue = CircularBuffer<Packet>()
@@ -250,8 +253,17 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 decoderMap.removeAll()
                 break outerLoop
             case .flush:
+                flushLock.lock()
+                let targetGeneration = flushGeneration
+                flushLock.unlock()
                 decoderMap.values.forEach { $0.doFlushCodec() }
-                state = .decoding
+                flushLock.lock()
+                handledFlushGeneration = targetGeneration
+                let shouldContinueDecoding = handledFlushGeneration == flushGeneration
+                flushLock.unlock()
+                if shouldContinueDecoding, state == .flush {
+                    state = .decoding
+                }
             case .decoding:
                 if isEndOfFile, packetQueue.count == 0 {
                     state = .finished
@@ -269,6 +281,9 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
 
     override func seek(time: TimeInterval) {
         packetQueue.flush()
+        flushLock.lock()
+        flushGeneration &+= 1
+        flushLock.unlock()
         super.seek(time: time)
         loopPacketQueue = nil
         if decodeOperation.isFinished {
