@@ -42,15 +42,18 @@ public final class MetalPlayView: UIView, VideoOutput {
         }
     }
 
+    private var hasConfiguredFrameRate = false
     private var fps = Float(60) {
         didSet {
-            if fps != oldValue {
-                if KSOptions.preferredFrame {
-                    let preferredFramesPerSecond = ceil(fps)
+            if !hasConfiguredFrameRate || fps != oldValue {
+                hasConfiguredFrameRate = true
+                if KSOptions.preferredFrame, fps.isFinite, fps > 0 {
+                    let clampedFps = min(120, max(15, ceil(fps)))
+                    let maxFramesPerSecond = clampedFps <= 30 ? 2 * clampedFps : min(120, max(60, clampedFps))
                     if #available(iOS 15.0, tvOS 15.0, macOS 14.0, *) {
-                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: preferredFramesPerSecond, maximum: 2 * preferredFramesPerSecond, __preferred: preferredFramesPerSecond)
+                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: clampedFps, maximum: maxFramesPerSecond, __preferred: clampedFps)
                     } else {
-                        displayLink.preferredFramesPerSecond = Int(preferredFramesPerSecond) << 1
+                        displayLink.preferredFramesPerSecond = Int(maxFramesPerSecond)
                     }
                 }
                 options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription)
@@ -109,6 +112,7 @@ public final class MetalPlayView: UIView, VideoOutput {
         subtitleTimer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.updateImageSubtitles()
         }
+        subtitleTimer?.fireDate = Date.distantFuture
         metalView.isHidden = true
         //        displayLink = CADisplayLink(block: renderFrame)
         displayLink = CADisplayLink(target: self, selector: #selector(renderFrame))
@@ -119,10 +123,12 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     public func play() {
         displayLink.isPaused = false
+        subtitleTimer?.fireDate = Date()
     }
 
     public func pause() {
         displayLink.isPaused = true
+        subtitleTimer?.fireDate = Date.distantFuture
     }
 
     @available(*, unavailable)
@@ -496,7 +502,19 @@ class MetalView: UIView {
               processColor: Bool, hdrOutput: Bool,
               sdrToHDR: Bool = false, edrHeadroom: Float = 1.0,
               gpuDeinterlace: Bool = false, anime4KPreset: Anime4KPreset = .off) {
-        metalLayer.drawableSize = size
+        var targetSize = size
+        #if canImport(UIKit)
+        let scale = window?.screen.scale ?? contentScaleFactor
+        if bounds.width > 0, bounds.height > 0, scale > 0, size.width > 0, size.height > 0 {
+            let maxPixelW = bounds.width * scale
+            let maxPixelH = bounds.height * scale
+            if size.width > maxPixelW || size.height > maxPixelH {
+                let ratio = min(maxPixelW / size.width, maxPixelH / size.height)
+                targetSize = CGSize(width: max(1, floor(size.width * ratio)), height: max(1, floor(size.height * ratio)))
+            }
+        }
+        #endif
+        metalLayer.drawableSize = targetSize
         metalLayer.pixelFormat = processColor ? (hdrOutput ? .bgr10a2Unorm : .bgra8Unorm) : KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
         let colorspace: CGColorSpace?
         if processColor {
