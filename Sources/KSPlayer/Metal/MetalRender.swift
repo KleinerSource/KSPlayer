@@ -25,6 +25,11 @@ class MetalRender {
     private let renderPassDescriptor = MTLRenderPassDescriptor()
     private let commandQueue = MetalRender.device.makeCommandQueue()
     private let colorModel = DoviDisplayModel()
+    private let anime4KPipeline = Anime4KPipeline()
+    private let inFlightSemaphore = DispatchSemaphore(value: 3)
+    private var yadifPipelines = [String: MTLRenderPipelineState]()
+    private var basePipelines = [String: MTLRenderPipelineState]()
+    private var previousLumaTexture: MTLTexture?
     private lazy var samplerState: MTLSamplerState? = {
         let samplerDescriptor = MTLSamplerDescriptor()
         samplerDescriptor.minFilter = .linear
@@ -77,6 +82,7 @@ class MetalRender {
     }()
 
     func clear(drawable: MTLDrawable) {
+        previousLumaTexture = nil
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
         guard let commandBuffer = commandQueue?.makeCommandBuffer(),
@@ -87,22 +93,46 @@ class MetalRender {
         encoder.endEncoding()
         commandBuffer.present(drawable)
         commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
     }
 
     @MainActor
     func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum = .plane, drawable: CAMetalDrawable,
-              colorFrame: VideoVTBFrame? = nil, hdrOutput: Bool = false) {
+              colorFrame: VideoVTBFrame? = nil, hdrOutput: Bool = false,
+              sdrToHDR: Bool = false, edrHeadroom: Float = 1.0,
+              gpuDeinterlace: Bool = false, anime4KPreset: Anime4KPreset = .off) {
+        guard inFlightSemaphore.wait(timeout: .now() + .milliseconds(33)) == .success else {
+            return
+        }
         let inputTextures = pixelBuffer.textures()
-        renderPassDescriptor.colorAttachments[0].texture = drawable.texture
-        guard !inputTextures.isEmpty, let commandBuffer = commandQueue?.makeCommandBuffer(), let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
+        let useAnime4K = anime4KPreset != .off && display == .plane
+        let targetTexture: MTLTexture
+        if useAnime4K, let intermediate = anime4KPipeline.prepareIntermediateTexture(
+            width: drawable.texture.width,
+            height: drawable.texture.height,
+            format: hdrOutput ? .rgba16Float : .bgra8Unorm
+        ) {
+            targetTexture = intermediate
+        } else {
+            targetTexture = drawable.texture
+        }
+        renderPassDescriptor.colorAttachments[0].texture = targetTexture
+        guard !inputTextures.isEmpty,
+              let commandBuffer = commandQueue?.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
+        else {
+            inFlightSemaphore.signal()
             return
         }
         encoder.pushDebugGroup("RenderFrame")
+        let useYadif = gpuDeinterlace && display == .plane && colorFrame == nil && (pixelBuffer.planeCount == 2 || pixelBuffer.planeCount == 3)
         let state: MTLRenderPipelineState
         if let colorFrame {
-            state = colorModel.pipeline(planeCount: pixelBuffer.planeCount, display: display, format: drawable.texture.pixelFormat)
-            colorModel.set(frame: colorFrame, pixelBuffer: pixelBuffer, hdrOutput: hdrOutput, encoder: encoder)
+            state = colorModel.pipeline(planeCount: pixelBuffer.planeCount, display: display, format: targetTexture.pixelFormat)
+            colorModel.set(frame: colorFrame, pixelBuffer: pixelBuffer, hdrOutput: hdrOutput, sdrToHDR: sdrToHDR, edrHeadroom: edrHeadroom, encoder: encoder)
+        } else if useYadif {
+            state = yadifPipeline(planeCount: pixelBuffer.planeCount, format: targetTexture.pixelFormat)
+        } else if useAnime4K {
+            state = basePipeline(planeCount: pixelBuffer.planeCount, format: targetTexture.pixelFormat)
         } else {
             state = display.pipeline(planeCount: pixelBuffer.planeCount, bitDepth: pixelBuffer.bitDepth)
         }
@@ -112,13 +142,51 @@ class MetalRender {
             texture.label = "texture\(index)"
             encoder.setFragmentTexture(texture, index: index)
         }
+        if useYadif, let curY = inputTextures.first {
+            let prevY = previousLumaTexture ?? curY
+            encoder.setFragmentTexture(prevY, index: pixelBuffer.planeCount)
+            var params = YADIFParams(
+                parity: 0,
+                hasTemporal: previousLumaTexture != nil ? 1 : 0,
+                texelSize: SIMD2<Float>(1.0 / max(Float(curY.width), 1.0), 1.0 / max(Float(curY.height), 1.0))
+            )
+            encoder.setFragmentBytes(&params, length: MemoryLayout<YADIFParams>.size, index: 3)
+        }
         setFragmentBuffer(pixelBuffer: pixelBuffer, encoder: encoder)
         display.set(encoder: encoder)
         encoder.popDebugGroup()
         encoder.endEncoding()
+        if useYadif, let curY = inputTextures.first {
+            previousLumaTexture = curY
+        }
+        if useAnime4K, targetTexture !== drawable.texture {
+            anime4KPipeline.encode(preset: anime4KPreset, source: targetTexture, destination: drawable.texture, commandBuffer: commandBuffer)
+        }
+        let retainedPixelBuffer = pixelBuffer
+        commandBuffer.addCompletedHandler { [semaphore = inFlightSemaphore] _ in
+            _ = retainedPixelBuffer
+            semaphore.signal()
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
+    }
+
+    private func basePipeline(planeCount: Int, format: MTLPixelFormat) -> MTLRenderPipelineState {
+        let name = planeCount == 3 ? "displayYUVTexture" : (planeCount == 2 ? "displayNV12Texture" : "displayTexture")
+        let key = "\(name)-\(format.rawValue)"
+        if let existing = basePipelines[key] { return existing }
+        let state = MetalRender.makePipelineState(fragmentFunction: name, isSphere: false, pixelFormat: format)
+        basePipelines[key] = state
+        return state
+    }
+
+    private func yadifPipeline(planeCount: Int, format: MTLPixelFormat) -> MTLRenderPipelineState {
+        let name = planeCount == 3 ? "yadifDeinterlaceYUV" : "yadifDeinterlaceNV12"
+        let key = "\(name)-\(format.rawValue)"
+        if let existing = yadifPipelines[key] { return existing }
+        let state = MetalRender.makePipelineState(fragmentFunction: name, isSphere: false, pixelFormat: format)
+        yadifPipelines[key] = state
+        return state
     }
 
     private func setFragmentBuffer(pixelBuffer: PixelBufferProtocol, encoder: MTLRenderCommandEncoder) {

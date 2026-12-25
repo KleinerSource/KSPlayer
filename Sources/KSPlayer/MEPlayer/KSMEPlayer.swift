@@ -148,7 +148,19 @@ public class KSMEPlayer: NSObject {
         userForwardBufferDuration = options.preferredForwardBufferDuration
         userMaxBufferDuration = options.maxBufferDuration
         KSOptions.setAudioSession()
-        audioOutput = KSOptions.audioPlayerType.init()
+        let selectedAudioOutput: AudioOutput
+        switch options.audioEnginePreference {
+        case .audioRenderer:
+            selectedAudioOutput = AudioRendererPlayer()
+        case .audioEngine:
+            selectedAudioOutput = AudioEnginePlayer()
+        case .automatic:
+            selectedAudioOutput = KSOptions.audioPlayerType.init()
+        }
+        if let renderer = selectedAudioOutput as? AudioRendererPlayer {
+            renderer.spatialAudioEnabled = options.spatialAudioEnabled
+        }
+        audioOutput = selectedAudioOutput
         playerItem = MEPlayerItem(url: url, options: options)
         sourceURL = url
         if options.videoDisable {
@@ -443,9 +455,14 @@ extension KSMEPlayer: MediaPlayerProtocol {
         return ["ffmpegVersion": String(cString: av_version_info()),
                 "decoder": track?.actualDecoder ?? "unknown",
                 "displayBackend": output?.actualRenderingBackend ?? "none",
+                "audioBackend": String(describing: type(of: audioOutput)),
+                "spatialAudio": String(options.spatialAudioEnabled),
                 "inputDynamicRange": output?.inputDynamicRange ?? "unknown",
                 "outputDynamicRange": output?.outputDynamicRange ?? "unknown",
                 "dolbyProfile": (output?.doviProfile ?? track?.dovi.map { Int($0.dv_profile) }).map(String.init) ?? "none",
+                "thermalRelief": String(output?.activeThermalRelief ?? false),
+                "anime4K": (output?.activeAnime4KPreset ?? .off).displayName,
+                "hdrSubtitles": String(output?.activeHDRSubtitles ?? false),
                 "isLive": String(isLive), "seekable": String(seekable)]
     }
 
@@ -795,13 +812,28 @@ private extension KSMEPlayer {
     }
 
     func connectSubtitleRenderer() {
-        (videoOutput as? MetalPlayView)?.imageSubtitleProvider = { [weak self] in
+        let output = videoOutput as? MetalPlayView
+        output?.imageSubtitleProvider = { [weak self] in
             guard let self, self.sessionActive, self.isReadyToPlay else { return nil }
             let tracks = self.tracks(mediaType: .subtitle).compactMap { $0 as? FFmpegAssetTrack }
                 .filter { $0.isEnabled && $0.isImageSubtitle }
             guard !tracks.isEmpty else { return nil }
             let time = self.displayedVideoTime - self.subtitleDelay
             return (time, tracks.flatMap { $0.search(for: time) })
+        }
+        output?.assSubtitleProvider = { [weak self] canvasSize, hdrMode, hdrNits in
+            guard let self, self.sessionActive, self.isReadyToPlay, self.options.enableLibassRendering else { return [] }
+            let tracks = self.tracks(mediaType: .subtitle).compactMap { $0 as? FFmpegAssetTrack }
+                .filter { $0.isEnabled && $0.isAssSubtitle && $0.assRenderer != nil }
+            guard !tracks.isEmpty else { return [] }
+            let time = self.displayedVideoTime - self.subtitleDelay
+            return tracks.compactMap { track in
+                guard let renderer = track.assRenderer else { return nil }
+                return AssOverlayRenderItem(
+                    id: ObjectIdentifier(track),
+                    result: renderer.render(at: time, canvasSize: canvasSize, hdrMode: hdrMode, hdrNits: hdrNits)
+                )
+            }
         }
     }
 
@@ -855,6 +887,18 @@ public extension KSMEPlayer {
     func setSubtitleTrack(_ track: (any MediaPlayerTrack)?) {
         tracks(mediaType: .subtitle).forEach { $0.isEnabled = false }
         if let track { select(track: track) }
+        (videoOutput as? MetalPlayView)?.clearSubtitles()
+    }
+
+    /// Enables or disables an independent secondary embedded subtitle track
+    /// without clearing the primary track (supports dual ASS/bitmap subtitles).
+    func setSecondarySubtitleTrack(_ track: (any MediaPlayerTrack)?, replacing previous: (any MediaPlayerTrack)? = nil) {
+        if let previous, previous !== track {
+            previous.isEnabled = false
+        }
+        if let track {
+            track.isEnabled = true
+        }
         (videoOutput as? MetalPlayView)?.clearSubtitles()
     }
 }

@@ -295,6 +295,8 @@ open class SubtitleModel: ObservableObject {
     public private(set) var subtitleInfos = [any SubtitleInfo]()
     @Published
     public private(set) var parts = [SubtitlePart]()
+    @Published
+    public private(set) var secondaryParts = [SubtitlePart]()
     public var subtitleDelay = 0.0 // s
     public var url: URL? {
         didSet {
@@ -309,7 +311,9 @@ open class SubtitleModel: ObservableObject {
             // 要用async，不能在更新UI的时候，修改Publishe变量
             DispatchQueue.main.async { [weak self] in
                 self?.parts = []
+                self?.secondaryParts = []
                 self?.selectedSubtitleInfo = nil
+                self?.secondarySubtitleInfo = nil
             }
         }
     }
@@ -317,10 +321,25 @@ open class SubtitleModel: ObservableObject {
     @Published
     public var selectedSubtitleInfo: (any SubtitleInfo)? {
         didSet {
-            oldValue?.isEnabled = false
+            if oldValue?.subtitleID != secondarySubtitleInfo?.subtitleID {
+                oldValue?.isEnabled = false
+            }
             selectedSubtitleInfo?.isEnabled = true
             if let url, let info = selectedSubtitleInfo as? URLSubtitleInfo, !info.downloadURL.isFileURL, let cache = subtitleDataSouces.first(where: { $0 is CacheSubtitleDataSouce }) as? CacheSubtitleDataSouce {
                 cache.addCache(fileURL: url, downloadURL: info.downloadURL)
+            }
+        }
+    }
+
+    @Published
+    public var secondarySubtitleInfo: (any SubtitleInfo)? {
+        didSet {
+            if oldValue?.subtitleID != selectedSubtitleInfo?.subtitleID {
+                oldValue?.isEnabled = false
+            }
+            secondarySubtitleInfo?.isEnabled = true
+            if secondarySubtitleInfo == nil {
+                secondaryParts = []
             }
         }
     }
@@ -334,13 +353,14 @@ open class SubtitleModel: ObservableObject {
     }
 
     public func subtitle(currentTime: TimeInterval) -> Bool {
+        var changed = false
         var newParts = [SubtitlePart]()
         if let subtile = selectedSubtitleInfo {
-            let currentTime = currentTime - subtile.delay - subtitleDelay
-            newParts = subtile.search(for: currentTime)
+            let adjustedTime = currentTime - subtile.delay - subtitleDelay
+            newParts = subtile.search(for: adjustedTime)
             if newParts.isEmpty {
                 newParts = parts.filter { part in
-                    part == currentTime
+                    part == adjustedTime
                 }
             }
         }
@@ -353,10 +373,29 @@ open class SubtitleModel: ObservableObject {
                 }
             }
             parts = newParts
-            return true
-        } else {
-            return false
+            changed = true
         }
+        var newSecondaryParts = [SubtitlePart]()
+        if let secondary = secondarySubtitleInfo {
+            let adjustedTime = currentTime - secondary.delay - subtitleDelay
+            newSecondaryParts = secondary.search(for: adjustedTime)
+            if newSecondaryParts.isEmpty {
+                newSecondaryParts = secondaryParts.filter { part in
+                    part == adjustedTime
+                }
+            }
+        }
+        if newSecondaryParts != secondaryParts {
+            for part in newSecondaryParts {
+                if let text = part.text as? NSMutableAttributedString {
+                    text.addAttributes([.font: SubtitleModel.textFont],
+                                       range: NSRange(location: 0, length: text.length))
+                }
+            }
+            secondaryParts = newSecondaryParts
+            changed = true
+        }
+        return changed
     }
 
     public func searchSubtitle(query: String?, languages: [String]) {

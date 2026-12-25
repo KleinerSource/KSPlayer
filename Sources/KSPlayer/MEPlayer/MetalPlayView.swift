@@ -64,6 +64,9 @@ public final class MetalPlayView: UIView, VideoOutput {
     public private(set) var outputDynamicRange = "sdr"
     public private(set) var doviProfile: Int?
     public private(set) var requiresMetal = false
+    public private(set) var activeThermalRelief = false
+    public private(set) var activeAnime4KPreset: Anime4KPreset = .off
+    public private(set) var activeHDRSubtitles = false
     public var supportsPictureInPicture: Bool { pixelBuffer != nil && !requiresMetal }
     /// 用displayLink会导致锁屏无法draw，
     /// 用DispatchSourceTimer的话，在播放4k视频的时候repeat的时间会变长,
@@ -81,7 +84,10 @@ public final class MetalPlayView: UIView, VideoOutput {
 
     private let metalView = MetalView()
     var imageSubtitleProvider: (() -> (time: TimeInterval, parts: [SubtitlePart])?)?
+    var assSubtitleProvider: ((CGSize, Bool, Float) -> [AssOverlayRenderItem])?
     private let subtitleLayer = CALayer()
+    private let assSubtitleLayer = CALayer()
+    private var assSublayers = [ObjectIdentifier: CALayer]()
     private var imageSubtitleParts = [SubtitlePart]()
     private var subtitleTimer: Timer?
     public weak var displayLayerDelegate: DisplayLayerDelegate?
@@ -92,10 +98,14 @@ public final class MetalPlayView: UIView, VideoOutput {
         addSubview(metalView)
         #if os(macOS)
         subtitleLayer.isGeometryFlipped = true
+        assSubtitleLayer.isGeometryFlipped = true
         #endif
         subtitleLayer.masksToBounds = true
         subtitleLayer.zPosition = 1
+        assSubtitleLayer.masksToBounds = true
+        assSubtitleLayer.zPosition = 2
         backingLayer?.addSublayer(subtitleLayer)
+        backingLayer?.addSublayer(assSubtitleLayer)
         subtitleTimer = .scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.updateImageSubtitles()
         }
@@ -189,6 +199,8 @@ public final class MetalPlayView: UIView, VideoOutput {
     func clearSubtitles() {
         imageSubtitleParts.removeAll()
         clearSubtitleLayers()
+        assSubtitleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        assSublayers.removeAll()
     }
 
     private func clearSubtitleLayers() {
@@ -200,8 +212,12 @@ public final class MetalPlayView: UIView, VideoOutput {
     private var displayedSubtitleIDs: [ObjectIdentifier] = []
     private var subtitleBounds = CGRect.zero
     func updateImageSubtitles() {
+        updateAssSubtitles()
         guard let snapshot = imageSubtitleProvider?() else {
-            clearSubtitles()
+            if !imageSubtitleParts.isEmpty || !(subtitleLayer.sublayers?.isEmpty ?? true) {
+                imageSubtitleParts.removeAll()
+                clearSubtitleLayers()
+            }
             return
         }
         // search 会消费队列；没有新字幕时，继续显示仍在有效期内的位图。
@@ -252,6 +268,73 @@ public final class MetalPlayView: UIView, VideoOutput {
         CATransaction.commit()
     }
 
+    func updateAssSubtitles() {
+        guard let provider = assSubtitleProvider else {
+            if !assSublayers.isEmpty {
+                assSubtitleLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+                assSublayers.removeAll()
+            }
+            return
+        }
+        let videoRect: CGRect
+        if let size = pixelBuffer?.size, size.width > 0, size.height > 0 {
+            let aspectSize = CGSize(width: size.width, height: size.height * (pixelBuffer?.aspectRatio.height ?? 1) / max(pixelBuffer?.aspectRatio.width ?? 1, 0.001))
+            if contentMode == .scaleToFill {
+                videoRect = bounds
+            } else if contentMode == .scaleAspectFill {
+                let scale = max(bounds.width / aspectSize.width, bounds.height / aspectSize.height)
+                videoRect = CGRect(x: (bounds.width - aspectSize.width * scale) / 2,
+                                   y: (bounds.height - aspectSize.height * scale) / 2,
+                                   width: aspectSize.width * scale, height: aspectSize.height * scale)
+            } else {
+                videoRect = AVMakeRect(aspectRatio: aspectSize, insideRect: bounds)
+            }
+        } else {
+            videoRect = bounds
+        }
+        guard videoRect.width >= 1, videoRect.height >= 1 else { return }
+        let items = provider(videoRect.size, activeHDRSubtitles, options.hdrSubtitleBrightnessNits)
+        let activeIDs = Set(items.map(\.id))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        assSubtitleLayer.frame = bounds
+        #if !os(tvOS)
+        if #available(iOS 17.0, macOS 14.0, *) {
+            assSubtitleLayer.wantsExtendedDynamicRangeContent = activeHDRSubtitles
+        }
+        #endif
+        for (id, layer) in assSublayers where !activeIDs.contains(id) {
+            layer.removeFromSuperlayer()
+            assSublayers.removeValue(forKey: id)
+        }
+        for item in items {
+            switch item.result {
+            case .unchanged:
+                continue
+            case .empty:
+                assSublayers[item.id]?.removeFromSuperlayer()
+                assSublayers.removeValue(forKey: item.id)
+            case let .frame(image, origin, canvasSize):
+                guard canvasSize.width > 0, canvasSize.height > 0 else { continue }
+                let layer = assSublayers[item.id] ?? {
+                    let created = CALayer()
+                    created.contentsGravity = .resize
+                    assSubtitleLayer.addSublayer(created)
+                    assSublayers[item.id] = created
+                    return created
+                }()
+                layer.contents = image
+                layer.frame = CGRect(
+                    x: videoRect.minX + origin.x * videoRect.width / canvasSize.width,
+                    y: videoRect.minY + origin.y * videoRect.height / canvasSize.height,
+                    width: CGFloat(image.width) * videoRect.width / canvasSize.width,
+                    height: CGFloat(image.height) * videoRect.height / canvasSize.height
+                )
+            }
+        }
+        CATransaction.commit()
+    }
+
     public func readNextFrame() {
         draw(force: true)
     }
@@ -286,13 +369,21 @@ extension MetalPlayView {
             let isHLG = pixelBuffer.transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG
             let customDovi = frame.doviMetadata != nil
             let inputHDR = isPQ || isHLG || customDovi
-            let hdrOutput = inputHDR && options.destinationDynamicRange != .sdr && screenSupportsHDR
-            let processColor = customDovi || (inputHDR && !hdrOutput)
+            let policyDecision = DynamicHDRPolicy.current(mode: options.dynamicHDRPolicyMode, playbackRate: 1.0)
+            activeThermalRelief = policyDecision.isThermalReliefActive
+            let headroom = screenEDRHeadroom
+            let sdrToHDR = options.enableSDRToHDR && !inputHDR && options.destinationDynamicRange != .sdr && headroom > 1.0 && policyDecision.allowSDRToHDR
+            let hdrOutput = (inputHDR || sdrToHDR) && options.destinationDynamicRange != .sdr && headroom > 1.0
+            let processColor = customDovi || sdrToHDR || (inputHDR && !hdrOutput)
+            let useAnime4K = options.anime4KPreset != .off && policyDecision.allowAnime4K && options.display == .plane
+            let useGPUDeinterlace = options.gpuDeinterlaceActive && policyDecision.allowGPUDeinterlace && options.display == .plane && !processColor
+            activeAnime4KPreset = useAnime4K ? options.anime4KPreset : .off
+            activeHDRSubtitles = hdrOutput && options.enableHDRSubtitles && policyDecision.allowHDRSubtitles
             let previousBackend = requiresMetal
-            requiresMetal = processColor || !options.isUseDisplayLayer() || pixelBuffer.cvPixelBuffer == nil
+            requiresMetal = processColor || useAnime4K || useGPUDeinterlace || !options.isUseDisplayLayer() || pixelBuffer.cvPixelBuffer == nil
             if previousBackend != requiresMetal { displayLayerDelegate?.renderingBackendDidChange() }
             inputDynamicRange = frame.doviProfile != nil ? "dolbyVision" : (isPQ ? "hdr10" : (isHLG ? "hlg" : "sdr"))
-            outputDynamicRange = hdrOutput ? (customDovi || isPQ ? "hdr10" : "hlg") : "sdr"
+            outputDynamicRange = sdrToHDR ? "hdr10-sdr2hdr" : (hdrOutput ? (customDovi || isPQ ? "hdr10" : "hlg") : "sdr")
             actualRenderingBackend = requiresMetal ? "metal" : "sampleBuffer"
             fps = frame.fps
             let cmtime = frame.cmtime
@@ -327,22 +418,24 @@ extension MetalPlayView {
                 }
                 checkFormatDescription(pixelBuffer: pixelBuffer)
                 metalView.draw(frame: frame, pixelBuffer: pixelBuffer, display: options.display, size: size,
-                               processColor: processColor, hdrOutput: hdrOutput)
+                               processColor: processColor, hdrOutput: hdrOutput,
+                               sdrToHDR: sdrToHDR, edrHeadroom: headroom,
+                               gpuDeinterlace: useGPUDeinterlace, anime4KPreset: activeAnime4KPreset)
             }
             renderSource?.setVideo(time: cmtime, position: frame.position)
         }
     }
 
-    private var screenSupportsHDR: Bool {
+    private var screenEDRHeadroom: Float {
         #if os(macOS)
-        return (window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1) > 1
+        return Float(window?.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0)
         #elseif os(iOS) || os(tvOS)
         if #available(iOS 16.0, tvOS 16.0, *) {
-            return (window?.screen ?? UIScreen.main).potentialEDRHeadroom > 1
+            return Float((window?.screen ?? UIScreen.main).potentialEDRHeadroom)
         }
-        return false
+        return 1.0
         #else
-        return false
+        return 1.0
         #endif
     }
 
@@ -400,7 +493,9 @@ class MetalView: UIView {
     }
 
     func draw(frame: VideoVTBFrame, pixelBuffer: PixelBufferProtocol, display: DisplayEnum, size: CGSize,
-              processColor: Bool, hdrOutput: Bool) {
+              processColor: Bool, hdrOutput: Bool,
+              sdrToHDR: Bool = false, edrHeadroom: Float = 1.0,
+              gpuDeinterlace: Bool = false, anime4KPreset: Anime4KPreset = .off) {
         metalLayer.drawableSize = size
         metalLayer.pixelFormat = processColor ? (hdrOutput ? .bgr10a2Unorm : .bgra8Unorm) : KSOptions.colorPixelFormat(bitDepth: pixelBuffer.bitDepth)
         let colorspace: CGColorSpace?
@@ -416,7 +511,12 @@ class MetalView: UIView {
             metalLayer.wantsExtendedDynamicRangeContent = hdrOutput
             // SDR has already been mapped by BT.2390. HDR output remains PQ
             // and is mapped to the actual panel once by Core Animation.
-            metalLayer.edrMetadata = hdrOutput ? frame.edrMetadata : nil
+            if sdrToHDR {
+                let peak = min(203.0 * max(edrHeadroom, 1.0), 1000.0)
+                metalLayer.edrMetadata = CAEDRMetadata.hdr10(minLuminance: 0.0001, maxLuminance: peak, opticalOutputScale: 10000)
+            } else {
+                metalLayer.edrMetadata = hdrOutput ? frame.edrMetadata : nil
+            }
         }
         #endif
         guard let drawable = metalLayer.nextDrawable() else {
@@ -424,7 +524,9 @@ class MetalView: UIView {
             return
         }
         render.draw(pixelBuffer: pixelBuffer, display: display, drawable: drawable,
-                    colorFrame: processColor ? frame : nil, hdrOutput: hdrOutput)
+                    colorFrame: processColor ? frame : nil, hdrOutput: hdrOutput,
+                    sdrToHDR: sdrToHDR, edrHeadroom: edrHeadroom,
+                    gpuDeinterlace: gpuDeinterlace, anime4KPreset: anime4KPreset)
     }
 }
 

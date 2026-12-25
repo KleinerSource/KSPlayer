@@ -9,7 +9,7 @@ Pod::Spec.new do |s|
 
     s.homepage         = 'https://github.com/KleinerSource/KSPlayer'
     s.authors = { 'kintan' => 'kingslay@icloud.com' }
-    s.license          = { :type => 'GPL-3.0', :file => 'LICENSE' }
+    s.license          = { :type => 'LGPL-3.0-or-later', :file => 'LICENSE' }
     s.source           = { :git => 'https://github.com/KleinerSource/KSPlayer.git', :tag => s.version.to_s }
 
     s.ios.deployment_target = '16.0'
@@ -28,7 +28,8 @@ Pod::Spec.new do |s|
         'KSPlayer_KSPlayer' => ['Sources/KSPlayer/Metal/*.metal']
     }
     s.dependency 'DisplayCriteria'
-    s.dependency 'FFmpegKit', '8.1.0'
+    s.dependency 'FFmpegKit', '9.0.2'
+    s.dependency 'Libass', '0.17.5'
     s.test_spec 'Tests' do |test_spec|
         test_spec.source_files = 'Tests/KSPlayerTests/*.swift'
         test_spec.resources = 'Tests/KSPlayerTests/Resources/*'

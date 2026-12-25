@@ -17,7 +17,8 @@ final class DoviDisplayModel {
         return state
     }
 
-    func set(frame: VideoVTBFrame, pixelBuffer: PixelBufferProtocol, hdrOutput: Bool, encoder: MTLRenderCommandEncoder) {
+    func set(frame: VideoVTBFrame, pixelBuffer: PixelBufferProtocol, hdrOutput: Bool,
+             sdrToHDR: Bool = false, edrHeadroom: Float = 1.0, encoder: MTLRenderCommandEncoder) {
         var data = frame.doviMetadata?.shaderData ?? [SIMD4<Float>](repeating: .zero, count: 186)
         // CV P010 is MSB aligned; FFmpeg yuv420p10le is LSB aligned.
         // Normalize both to code/(2^depth-1), including the 65535/65472 factor.
@@ -29,12 +30,18 @@ final class DoviDisplayModel {
         } else {
             data[0].x = 1
         }
-        if frame.doviMetadata == nil {
+        if sdrToHDR {
+            data[0].y = 4
+            data[0].z = 1
+            data[1].x = max(1.0, min(8.0, edrHeadroom))
+        } else if frame.doviMetadata == nil {
             data[0].y = pixelBuffer.transferFunction == kCVImageBufferTransferFunction_ITU_R_2100_HLG ? 2 : 1
             data[1].x = 0.7518271 // PQ(1000 nits), default when no peak metadata
             if let peak = frame.contentPeakNits, peak > 0 { data[1].x = Self.pqEncode(peak / 10000) }
         }
-        data[0].z = hdrOutput ? 1 : 0
+        if !sdrToHDR {
+            data[0].z = hdrOutput ? 1 : 0
+        }
         data[1].y = Self.pqEncode(0.01) // 100-nit SDR reference white
         data[1].z = pixelBuffer.colorPrimaries == kCVImageBufferColorPrimaries_ITU_R_2020 || frame.doviMetadata != nil ? 1 : 0
         data[1].w = pixelBuffer.yCbCrMatrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 ? 2 :

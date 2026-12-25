@@ -154,4 +154,48 @@ class SubtitleTest: XCTestCase {
         """
         XCTAssertTrue(AssParse().canParse(scanner: Scanner(string: valid)))
     }
+
+    func testSecondarySubtitleModelTracksIndependently() {
+        let primary = KSSubtitle()
+        primary.parts = [SubtitlePart(0, 5, "Primary")]
+        let secondary = KSSubtitle()
+        secondary.parts = [SubtitlePart(1, 4, "Secondary")]
+
+        let primaryInfo = TestSubtitleInfo(subtitleID: "p", name: "Primary", subtitle: primary)
+        let secondaryInfo = TestSubtitleInfo(subtitleID: "s", name: "Secondary", subtitle: secondary)
+
+        let model = SubtitleModel()
+        model.selectedSubtitleInfo = primaryInfo
+        model.secondarySubtitleInfo = secondaryInfo
+        XCTAssertTrue(primaryInfo.isEnabled)
+        XCTAssertTrue(secondaryInfo.isEnabled)
+
+        XCTAssertTrue(model.subtitle(currentTime: 2))
+        XCTAssertEqual(model.parts.count, 1)
+        XCTAssertEqual(model.secondaryParts.count, 1)
+
+        model.secondarySubtitleInfo = nil
+        XCTAssertTrue(primaryInfo.isEnabled)
+        XCTAssertFalse(secondaryInfo.isEnabled)
+        XCTAssertTrue(model.secondaryParts.isEmpty)
+        XCTAssertEqual(model.parts.count, 1)
+    }
+}
+
+private final class TestSubtitleInfo: SubtitleInfo {
+    let subtitleID: String
+    let name: String
+    var delay: TimeInterval = 0
+    var isEnabled = false
+    private let subtitle: KSSubtitle
+
+    init(subtitleID: String, name: String, subtitle: KSSubtitle) {
+        self.subtitleID = subtitleID
+        self.name = name
+        self.subtitle = subtitle
+    }
+
+    func search(for time: TimeInterval) -> [SubtitlePart] {
+        subtitle.search(for: time)
+    }
 }

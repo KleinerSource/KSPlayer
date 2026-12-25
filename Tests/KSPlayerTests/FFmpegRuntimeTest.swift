@@ -6,6 +6,9 @@ import XCTest
 
 final class FFmpegRuntimeTest: XCTestCase {
     func testMatchingRuntimeIsAccepted() {
+        XCTAssertGreaterThanOrEqual(LIBAVFORMAT_VERSION_MAJOR, 63)
+        XCTAssertGreaterThanOrEqual(LIBAVCODEC_VERSION_MAJOR, 63)
+        XCTAssertGreaterThanOrEqual(LIBAVUTIL_VERSION_MAJOR, 61)
         XCTAssertTrue(MEPlayerItem.isFFmpegRuntimeCompatible(formatVersion: avformat_version(),
                                                             codecVersion: avcodec_version(),
                                                             utilVersion: avutil_version()))

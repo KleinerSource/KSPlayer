@@ -98,15 +98,25 @@ open class KSOptions {
     // audio
     public var audioFilters = [String]()
     public var syncDecodeAudio = false
-    // sutile
+    public var audioEnginePreference: AudioEnginePreference = .automatic
+    public var spatialAudioEnabled = true
+    // subtitle
     public var autoSelectEmbedSubtitle = true
     public var isSeekImageSubtitle = false
+    public var enableLibassRendering = true
+    public var enableHDRSubtitles = false
+    public var hdrSubtitleBrightnessNits: Float = 203.0
     // video
     public var display = DisplayEnum.plane
     public var videoDelay = 0.0 // s
     public var autoDeInterlace = false
+    public var deinterlaceMode: DeinterlaceMode = .auto
+    internal var gpuDeinterlaceActive = false
     public var autoRotate = true
     public var destinationDynamicRange: DynamicRange?
+    public var enableSDRToHDR = false
+    public var dynamicHDRPolicyMode: DynamicHDRPolicyMode = .automatic
+    public var anime4KPreset: Anime4KPreset = .off
     public var videoAdaptable = true
     public var videoFilters = [String]()
     public var syncDecodeVideo = false
@@ -341,27 +351,29 @@ open class KSOptions {
      */
     open func process(assetTrack: some MediaPlayerTrack) {
         if assetTrack.mediaType == .video {
+            gpuDeinterlaceActive = false
             if [FFmpegFieldOrder.bb, .bt, .tt, .tb].contains(assetTrack.fieldOrder) {
-                // todo 先不要用yadif_videotoolbox，不然会crash。这个后续在看下要怎么解决
-                hardwareDecode = false
-                asynchronousDecompression = false
-                let yadif = hardwareDecode ? "yadif_videotoolbox" : "yadif"
-                var yadifMode = KSOptions.yadifMode
-//                if let assetTrack = assetTrack as? FFmpegAssetTrack {
-//                    if assetTrack.realFrameRate.num == 2 * assetTrack.avgFrameRate.num, assetTrack.realFrameRate.den == assetTrack.avgFrameRate.den {
-//                        if yadifMode == 1 {
-//                            yadifMode = 0
-//                        } else if yadifMode == 3 {
-//                            yadifMode = 2
-//                        }
-//                    }
-//                }
-                if KSOptions.deInterlaceAddIdet {
-                    videoFilters.append("idet")
-                }
-                videoFilters.append("\(yadif)=mode=\(yadifMode):parity=-1:deint=1")
-                if yadifMode == 1 || yadifMode == 3 {
-                    assetTrack.nominalFrameRate = assetTrack.nominalFrameRate * 2
+                switch deinterlaceMode {
+                case .off:
+                    break
+                case .auto, .metalYadif, .videoToolboxTemporal:
+                    if hardwareDecode {
+                        gpuDeinterlaceActive = deinterlaceMode != .videoToolboxTemporal || !asynchronousDecompression
+                        break
+                    }
+                    fallthrough
+                case .cpuYadif:
+                    hardwareDecode = false
+                    asynchronousDecompression = false
+                    let yadif = "yadif"
+                    let yadifMode = KSOptions.yadifMode
+                    if KSOptions.deInterlaceAddIdet {
+                        videoFilters.append("idet")
+                    }
+                    videoFilters.append("\(yadif)=mode=\(yadifMode):parity=-1:deint=1")
+                    if yadifMode == 1 || yadifMode == 3 {
+                        assetTrack.nominalFrameRate = assetTrack.nominalFrameRate * 2
+                    }
                 }
             }
         }
@@ -501,6 +513,20 @@ public enum VideoInterlacingType: String {
     case bff
     case progressive
     case undetermined
+}
+
+public enum DeinterlaceMode: Int, Sendable {
+    case off = 0
+    case auto = 1
+    case metalYadif = 2
+    case videoToolboxTemporal = 3
+    case cpuYadif = 4
+}
+
+public enum AudioEnginePreference: Int, Sendable {
+    case automatic = 0
+    case audioEngine = 1
+    case audioRenderer = 2
 }
 
 public extension KSOptions {

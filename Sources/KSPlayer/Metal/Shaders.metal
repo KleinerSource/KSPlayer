@@ -83,8 +83,109 @@ float3 colorYCbCr(float3 signal, constant float4 *data) {
     return float3(y + 1.402f * cbcr.y, y - 0.344136f * cbcr.x - 0.714136f * cbcr.y, y + 1.772f * cbcr.x);
 }
 
+// C1-continuous, strictly monotonic 203-nit SDR-to-HDR spline (in PQ-linear
+// units where 1.0 == 10000 nits). Linear below the knee to preserve midtones.
+float colorSDRToHDRSpline(float x, float headroom) {
+    const float diffuseWhite = 203.0f / 10000.0f;
+    const float peak = min(203.0f * max(headroom, 1.0f), 1000.0f) / 10000.0f;
+    float s = clamp(x, 0.0f, 1.0f);
+    if (s <= 0.0f) {
+        return 0.0f;
+    }
+    if (headroom <= 1.001f || peak <= diffuseWhite + 1e-6f) {
+        return s * diffuseWhite;
+    }
+    const float knee = 0.65f;
+    if (s <= knee) {
+        return s * diffuseWhite;
+    }
+    const float span = 1.0f - knee;
+    const float t = (s - knee) / span;
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+    const float yk = knee * diffuseWhite;
+    const float dy = peak - yk;
+    const float m0 = min(diffuseWhite * span, 3.0f * dy);
+    const float m1 = min(0.25f * dy, 3.0f * dy);
+    float y = (2.0f * t3 - 3.0f * t2 + 1.0f) * yk
+            + (t3 - 2.0f * t2 + t) * m0
+            + (-2.0f * t3 + 3.0f * t2) * peak
+            + (t3 - t2) * m1;
+    return clamp(y, yk, peak);
+}
+
+float3 colorSDRToHDR(float3 signal, constant float4 *data, bool rgbInput = false) {
+    float3 rgb = clamp(rgbInput ? signal : colorYCbCr(signal, data), 0.0f, 1.0f);
+    float3 linear = select(rgb / 12.92f, pow((rgb + 0.055f) / 1.055f, float3(2.4f)), rgb > 0.04045f);
+    float luminance = dot(linear, float3(0.2126f, 0.7152f, 0.0722f));
+    float mapped = colorSDRToHDRSpline(luminance, data[1].x);
+    linear *= luminance > 1e-8f ? mapped / luminance : 0.0f;
+    // BT.709 -> BT.2020 linear D65
+    float3 bt2020 = float3(
+        dot(linear, float3(0.627404f, 0.329283f, 0.043313f)),
+        dot(linear, float3(0.069097f, 0.919540f, 0.011362f)),
+        dot(linear, float3(0.016391f, 0.088013f, 0.895595f))
+    );
+    return colorPQEncode(max(bt2020, 0.0f));
+}
+
+// Spatial edge-directed YADIF interpolation with optional temporal clamping.
+float yadifInterpolate(
+    float cTop, float cBot,
+    float lTop, float lBot,
+    float rTop, float rBot,
+    float prevCur, float nextCur,
+    float prevTop, float prevBot,
+    float nextTop, float nextBot,
+    bool hasTemporal
+) {
+    float dCenter = abs(cTop - cBot);
+    float dDiagL = abs(lTop - rBot);
+    float dDiagR = abs(rTop - lBot);
+    float spatial = 0.5f * (cTop + cBot);
+    if (dDiagL < dCenter && dDiagL <= dDiagR) {
+        spatial = 0.5f * (lTop + rBot);
+    } else if (dDiagR < dCenter && dDiagR < dDiagL) {
+        spatial = 0.5f * (rTop + lBot);
+    }
+    if (!hasTemporal) {
+        return spatial;
+    }
+    float temporalAvg = 0.5f * (prevCur + nextCur);
+    float diff0 = abs(prevCur - nextCur) * 0.5f;
+    float diff1 = (abs(prevTop - cTop) + abs(prevBot - cBot)) * 0.5f;
+    float diff2 = (abs(nextTop - cTop) + abs(nextBot - cBot)) * 0.5f;
+    float maxDiff = max(diff0, max(diff1, diff2));
+    return clamp(spatial, temporalAvg - maxDiff, temporalAvg + maxDiff);
+}
+
+float anime4kLuma(float3 rgb) {
+    return dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+}
+
+// Edge-aware line darkening and clamped detail restoration (pure Metal, no glslang).
+float3 anime4kRestoreSample(
+    float3 center,
+    float3 n, float3 s, float3 e, float3 w,
+    float strength,
+    float darkenStrength,
+    float clampDelta
+) {
+    float3 avg = (n + s + e + w) * 0.25f;
+    float3 detail = clamp((center - avg) * strength, -clampDelta, clampDelta);
+    float lCenter = anime4kLuma(center);
+    float lMax = max(max(anime4kLuma(n), anime4kLuma(s)), max(anime4kLuma(e), anime4kLuma(w)));
+    float lineDelta = max(lMax - lCenter, 0.0f);
+    float darken = min(lineDelta * darkenStrength, clampDelta);
+    float3 result = center + detail - float3(darken);
+    return clamp(result, float3(0.0f), float3(1.0f));
+}
+
 float3 colorHDR(float3 signal, constant float4 *data, bool rgbInput = false) {
     signal *= data[0].x;
+    if (data[0].y == 4) {
+        return colorSDRToHDR(signal, data, rgbInput);
+    }
     float3 linear;
     if (data[0].y == 3) {
         signal = colorDoviReshape(signal, data);
@@ -237,4 +338,124 @@ fragment half4 displayYCCTexture(VertexOut in [[ stage_in ]],
     half3 rgb = lms2rgb*lms;
     rgb = shaderDeLinearize(rgb);
     return half4(rgb, 1);
+}
+
+struct YADIFParams {
+    int parity; // 0 = interpolate odd rows, 1 = interpolate even rows
+    int hasTemporal;
+    float2 texelSize;
+};
+
+struct Anime4KParams {
+    float strength;
+    float darkenStrength;
+    float clampDelta;
+    int passMode;
+};
+
+fragment half4 yadifDeinterlaceNV12(
+    VertexOut in [[stage_in]],
+    texture2d<float> curY [[texture(0)]],
+    texture2d<float> curUV [[texture(1)]],
+    texture2d<float> prevY [[texture(2)]],
+    sampler s [[sampler(0)]],
+    constant float3x3& yuvToBGRMatrix [[buffer(0)]],
+    constant float3& colorOffset [[buffer(1)]],
+    constant uchar3& leftShift [[buffer(2)]],
+    constant YADIFParams& params [[buffer(3)]]
+) {
+    float2 uv = in.textureCoordinate;
+    float rowIndex = floor(uv.y / max(params.texelSize.y, 1e-6f));
+    bool interpolate = (int(rowIndex) & 1) == params.parity;
+    float yVal = curY.sample(s, uv).r;
+    if (interpolate) {
+        float2 dx = float2(params.texelSize.x, 0.0f);
+        float2 dy = float2(0.0f, params.texelSize.y);
+        float cTop = curY.sample(s, uv - dy).r;
+        float cBot = curY.sample(s, uv + dy).r;
+        float lTop = curY.sample(s, uv - dx - dy).r;
+        float lBot = curY.sample(s, uv - dx + dy).r;
+        float rTop = curY.sample(s, uv + dx - dy).r;
+        float rBot = curY.sample(s, uv + dx + dy).r;
+        float pCur = prevY.sample(s, uv).r;
+        float pTop = prevY.sample(s, uv - dy).r;
+        float pBot = prevY.sample(s, uv + dy).r;
+        yVal = yadifInterpolate(cTop, cBot, lTop, lBot, rTop, rBot, pCur, yVal, pTop, pBot, cTop, cBot, params.hasTemporal != 0);
+    }
+    float2 cbcr = curUV.sample(s, uv).rg;
+    float3 yuv = float3(yVal, cbcr.x, cbcr.y);
+    return half4(half3x3(yuvToBGRMatrix) * (half3(yuv) * half3(leftShift) + half3(colorOffset)), 1);
+}
+
+fragment half4 yadifDeinterlaceYUV(
+    VertexOut in [[stage_in]],
+    texture2d<float> curY [[texture(0)]],
+    texture2d<float> curU [[texture(1)]],
+    texture2d<float> curV [[texture(2)]],
+    texture2d<float> prevY [[texture(3)]],
+    sampler s [[sampler(0)]],
+    constant float3x3& yuvToBGRMatrix [[buffer(0)]],
+    constant float3& colorOffset [[buffer(1)]],
+    constant uchar3& leftShift [[buffer(2)]],
+    constant YADIFParams& params [[buffer(3)]]
+) {
+    float2 uv = in.textureCoordinate;
+    float rowIndex = floor(uv.y / max(params.texelSize.y, 1e-6f));
+    bool interpolate = (int(rowIndex) & 1) == params.parity;
+    float yVal = curY.sample(s, uv).r;
+    if (interpolate) {
+        float2 dx = float2(params.texelSize.x, 0.0f);
+        float2 dy = float2(0.0f, params.texelSize.y);
+        float cTop = curY.sample(s, uv - dy).r;
+        float cBot = curY.sample(s, uv + dy).r;
+        float lTop = curY.sample(s, uv - dx - dy).r;
+        float lBot = curY.sample(s, uv - dx + dy).r;
+        float rTop = curY.sample(s, uv + dx - dy).r;
+        float rBot = curY.sample(s, uv + dx + dy).r;
+        float pCur = prevY.sample(s, uv).r;
+        float pTop = prevY.sample(s, uv - dy).r;
+        float pBot = prevY.sample(s, uv + dy).r;
+        yVal = yadifInterpolate(cTop, cBot, lTop, lBot, rTop, rBot, pCur, yVal, pTop, pBot, cTop, cBot, params.hasTemporal != 0);
+    }
+    float uVal = curU.sample(s, uv).r;
+    float vVal = curV.sample(s, uv).r;
+    float3 yuv = float3(yVal, uVal, vVal);
+    return half4(half3x3(yuvToBGRMatrix) * (half3(yuv) * half3(leftShift) + half3(colorOffset)), 1);
+}
+
+fragment half4 anime4kRestoreFragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    sampler s [[sampler(0)]],
+    constant Anime4KParams& params [[buffer(0)]]
+) {
+    float2 texel = float2(1.0f / max(float(source.get_width()), 1.0f),
+                          1.0f / max(float(source.get_height()), 1.0f));
+    float2 uv = in.textureCoordinate;
+    float3 c = source.sample(s, uv).rgb;
+    float3 n = source.sample(s, uv - float2(0.0f, texel.y)).rgb;
+    float3 st = source.sample(s, uv + float2(0.0f, texel.y)).rgb;
+    float3 e = source.sample(s, uv + float2(texel.x, 0.0f)).rgb;
+    float3 w = source.sample(s, uv - float2(texel.x, 0.0f)).rgb;
+    return half4(half3(anime4kRestoreSample(c, n, st, e, w, params.strength, params.darkenStrength, params.clampDelta)), 1);
+}
+
+fragment half4 anime4kUpscaleSharpenFragment(
+    VertexOut in [[stage_in]],
+    texture2d<float> source [[texture(0)]],
+    sampler s [[sampler(0)]],
+    constant Anime4KParams& params [[buffer(0)]]
+) {
+    float2 texel = float2(1.0f / max(float(source.get_width()), 1.0f),
+                          1.0f / max(float(source.get_height()), 1.0f));
+    float2 uv = in.textureCoordinate;
+    float3 c = source.sample(s, uv).rgb;
+    float3 n = source.sample(s, uv - float2(0.0f, texel.y)).rgb;
+    float3 st = source.sample(s, uv + float2(0.0f, texel.y)).rgb;
+    float3 e = source.sample(s, uv + float2(texel.x, 0.0f)).rgb;
+    float3 w = source.sample(s, uv - float2(texel.x, 0.0f)).rgb;
+    float lH = abs(anime4kLuma(e) - anime4kLuma(w));
+    float lV = abs(anime4kLuma(n) - anime4kLuma(st));
+    float adaptive = params.strength * (0.65f + 0.35f * clamp(max(lH, lV) * 4.0f, 0.0f, 1.0f));
+    return half4(half3(anime4kRestoreSample(c, n, st, e, w, adaptive, params.darkenStrength, params.clampDelta)), 1);
 }

@@ -185,6 +185,16 @@ class DecompressionSession {
             VTSessionSetProperty(decompressionSession, key: kVTDecompressionPropertyKey_PropagatePerFrameHDRDisplayMetadata,
                                  value: kCFBooleanTrue)
         }
+        if [FFmpegFieldOrder.bb, .bt, .tt, .tb].contains(assetTrack.fieldOrder),
+           [DeinterlaceMode.auto, .videoToolboxTemporal].contains(options.deinterlaceMode)
+        {
+            VTSessionSetProperty(decompressionSession,
+                                 key: kVTDecompressionPropertyKey_FieldMode,
+                                 value: kVTDecompressionProperty_FieldMode_DeinterlaceFields)
+            VTSessionSetProperty(decompressionSession,
+                                 key: kVTDecompressionPropertyKey_DeinterlaceMode,
+                                 value: kVTDecompressionProperty_DeinterlaceMode_Temporal)
+        }
         if let destinationDynamicRange = options.availableDynamicRange(nil) {
             let pixelTransferProperties = [kVTPixelTransferPropertyKey_DestinationColorPrimaries: destinationDynamicRange.colorPrimaries,
                                            kVTPixelTransferPropertyKey_DestinationTransferFunction: destinationDynamicRange.transferFunction,

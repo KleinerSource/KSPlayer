@@ -30,8 +30,10 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public let audioDescriptor: AudioDescriptor?
     // subtitle
     public let isImageSubtitle: Bool
+    public let isAssSubtitle: Bool
     public var delay: TimeInterval = 0
     var subtitle: SyncPlayerItemTrack<SubtitleFrame>?
+    var assRenderer: AssRenderer?
     // video
     public private(set) var rotation: Int16 = 0
     public var dovi: DOVIDecoderConfigurationRecord?
@@ -243,7 +245,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
                                           count: codecpar.nb_coded_side_data)
             let sar = codecpar.sample_aspect_ratio.size
             var extradataSize = Int32(0)
-            var extradata = codecpar.extradata
+            let extradata = codecpar.extradata
             let atomsData: Data?
             if let extradata {
                 extradataSize = codecpar.extradata_size
@@ -256,21 +258,10 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
                 atomsData = Data(bytes: extradata, count: Int(extradataSize))
             } else {
                 if codecType.rawValue == kCMVideoCodecType_VP9 {
-                    // ff_videotoolbox_vpcc_extradata_create
-                    var ioContext: UnsafeMutablePointer<AVIOContext>?
-                    guard avio_open_dyn_buf(&ioContext) == 0 else {
+                    guard let configuration = vp9Configuration(codecpar) else {
                         return nil
                     }
-                    ff_isom_write_vpcc(nil, ioContext, nil, 0, &self.codecpar)
-                    extradataSize = avio_close_dyn_buf(ioContext, &extradata)
-                    guard let extradata else {
-                        return nil
-                    }
-                    var data = Data()
-                    var array: [UInt8] = [1, 0, 0, 0]
-                    data.append(&array, count: 4)
-                    data.append(extradata, count: Int(extradataSize))
-                    atomsData = data
+                    atomsData = configuration
                 } else {
                     atomsData = nil
                 }
@@ -317,6 +308,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
         formatDescription = formatDescriptionOut
         bitsPerRawSample = codecpar.bits_per_raw_sample
         isImageSubtitle = [AV_CODEC_ID_DVD_SUBTITLE, AV_CODEC_ID_DVB_SUBTITLE, AV_CODEC_ID_DVB_TELETEXT, AV_CODEC_ID_HDMV_PGS_SUBTITLE].contains(codecpar.codec_id)
+        isAssSubtitle = [AV_CODEC_ID_ASS, AV_CODEC_ID_SSA].contains(codecpar.codec_id)
         trackID = 0
     }
 

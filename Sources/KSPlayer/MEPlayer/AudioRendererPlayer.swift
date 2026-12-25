@@ -35,6 +35,13 @@ public class AudioRendererPlayer: AudioOutput {
         }
     }
 
+    public var spatialAudioEnabled: Bool = true {
+        didSet {
+            if #available(tvOS 15.0, iOS 15.0, macOS 12.0, *) {
+                renderer.allowedAudioSpatializationFormats = spatialAudioEnabled ? .monoStereoAndMultichannel : []
+            }
+        }
+    }
     public weak var renderSource: OutputRenderSourceDelegate?
     private var periodicTimeObserver: Any?
     private let renderer = AVSampleBufferAudioRenderer()
