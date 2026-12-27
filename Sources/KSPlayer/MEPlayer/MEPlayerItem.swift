@@ -46,6 +46,17 @@ public final class MEPlayerItem: Sendable {
         // 解码/网络错误不能因返回时刚好超过截止时间而被改写。
         deadlineExpired && result == AVError.exit.code ? -Int32(ETIMEDOUT) : result
     }
+    /// 解封装阶段瞬态损坏包的连续容错上限（同时涵盖音视频与字幕包），
+    /// 避免局部坏包直接中断整场播放，同时防止持续损坏导致死循环。
+    static let maxConsecutiveReadInvalidData = 32
+    /// 仅在底层 AVIO 无 IO 错误且未超上限时跳过瞬态 INVALIDDATA。
+    static func shouldSkipReadInvalidData(
+        result: Int32,
+        ioError: Int32,
+        consecutiveCount: Int
+    ) -> Bool {
+        result == AVError.invalidData.code && ioError == 0 && consecutiveCount < maxConsecutiveReadInvalidData
+    }
     private var formatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputFormatCtx: UnsafeMutablePointer<AVFormatContext>?
     private var outputPacket: UnsafeMutablePointer<AVPacket>?
@@ -61,6 +72,8 @@ public final class MEPlayerItem: Sendable {
     private var videoClock = KSClock()
     private var isFirst = true
     private var isSeek = false
+    /// 连续跳过的解封装损坏包计数；成功读包、重开或 seek 后清零。
+    private var readInvalidDataCount = 0
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
     var packetBufferSize: Int { allPlayerItemTracks.reduce(0) { $0 + $1.packetBufferSize } }
     private var maxFrameDuration = 10.0
@@ -217,6 +230,7 @@ extension MEPlayerItem {
     }
 
     private func openThread() {
+        readInvalidDataCount = 0
         guard Self.isFFmpegRuntimeCompatible(formatVersion: avformat_version(),
                                              codecVersion: avcodec_version(),
                                              utilVersion: avutil_version())
@@ -595,6 +609,7 @@ extension MEPlayerItem {
                     continue
                 }
                 isSeek = true
+                readInvalidDataCount = 0
                 allPlayerItemTracks.forEach { $0.seek(time: seekToTime) }
                 audioClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
                 videoClock.time = CMTime(seconds: seekToTime, preferredTimescale: time.timescale) + startTime
@@ -648,6 +663,7 @@ extension MEPlayerItem {
             return readResult
         }
         if readResult == 0 {
+            readInvalidDataCount = 0
             if let outputFormatCtx, let formatCtx {
                 let index = Int(corePacket.pointee.stream_index)
                 if let outputIndex = streamMapping[index],
@@ -691,6 +707,7 @@ extension MEPlayerItem {
                         audioTrack?.isLoopModel = true
                         videoTrack?.isLoopModel = true
                         let target = startTime + CMTime(seconds: loopRange.lowerBound, preferredTimescale: CMTimeScale(AV_TIME_BASE))
+                        readInvalidDataCount = 0
                         _ = av_seek_frame(formatCtx, -1, target.value, AVSEEK_FLAG_BACKWARD)
                         return readResult  // 当前 packet 已越界，丢弃；下一次 read 从 lowerBound 关键帧开始
                     }
@@ -711,16 +728,24 @@ extension MEPlayerItem {
                 }
             }
         } else {
-            if readResult == AVError.eof.code || (avio_feof(formatCtx?.pointee.pb) > 0 && (formatCtx?.pointee.pb?.pointee.error ?? 0) == 0) {
+            let ioError = formatCtx?.pointee.pb?.pointee.error ?? 0
+            if readResult == AVError.eof.code || (avio_feof(formatCtx?.pointee.pb) > 0 && ioError == 0) {
                 if options.isLoopPlay, allPlayerItemTracks.allSatisfy({ !$0.isLoopModel }) {
                     allPlayerItemTracks.forEach { $0.isLoopModel = true }
+                    readInvalidDataCount = 0
                     _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
                 } else {
                     allPlayerItemTracks.forEach { $0.isEndOfFile = true }
                     state = .finished
                 }
+            } else if Self.shouldSkipReadInvalidData(
+                result: readResult,
+                ioError: ioError,
+                consecutiveCount: readInvalidDataCount
+            ) {
+                readInvalidDataCount += 1
+                KSLog("Skipping invalid demux packet (\(readInvalidDataCount)): \(AVError.invalidData)")
             } else {
-                //                        if IS_AVERROR_INVALIDDATA(readResult)
                 error = .init(errorCode: .readFrame, avErrorCode: readResult)
             }
         }

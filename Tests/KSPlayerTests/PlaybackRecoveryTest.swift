@@ -120,6 +120,44 @@ final class PlaybackRecoveryTest: XCTestCase {
         ))
     }
 
+    func testReadFrameInvalidDataToleranceIsBounded() {
+        XCTAssertTrue(MEPlayerItem.shouldSkipReadInvalidData(
+            result: AVError.invalidData.code,
+            ioError: 0,
+            consecutiveCount: 0
+        ))
+        XCTAssertTrue(MEPlayerItem.shouldSkipReadInvalidData(
+            result: AVError.invalidData.code,
+            ioError: 0,
+            consecutiveCount: MEPlayerItem.maxConsecutiveReadInvalidData - 1
+        ))
+        XCTAssertFalse(MEPlayerItem.shouldSkipReadInvalidData(
+            result: AVError.invalidData.code,
+            ioError: 0,
+            consecutiveCount: MEPlayerItem.maxConsecutiveReadInvalidData
+        ))
+        XCTAssertFalse(MEPlayerItem.shouldSkipReadInvalidData(
+            result: AVError.invalidData.code,
+            ioError: -Int32(EIO),
+            consecutiveCount: 0
+        ))
+        XCTAssertFalse(MEPlayerItem.shouldSkipReadInvalidData(
+            result: AVError.invalidData.code,
+            ioError: AVError.invalidData.code,
+            consecutiveCount: 0
+        ))
+        XCTAssertFalse(MEPlayerItem.shouldSkipReadInvalidData(
+            result: -Int32(ETIMEDOUT),
+            ioError: 0,
+            consecutiveCount: 0
+        ))
+        XCTAssertFalse(MEPlayerItem.shouldSkipReadInvalidData(
+            result: -Int32(ENOMEM),
+            ioError: 0,
+            consecutiveCount: 0
+        ))
+    }
+
     func testStreamingDefaultsPreserveExplicitTransportAndSRTParameters() {
         let options = KSOptions()
         let rtsp = URL(string: "rtsp://example.invalid/live")!
