@@ -121,7 +121,9 @@ public final class MEPlayerItem: Sendable {
             case .reading:
                 timer.fireDate = Date.distantPast
             case .closed:
-                timer.invalidate()
+                runOnMainThread { [weak self] in
+                    self?.timer.invalidate()
+                }
             case .failed:
                 delegate?.sourceDidFailed(source: self, error: error)
                 timer.fireDate = Date.distantFuture
@@ -360,10 +362,22 @@ extension MEPlayerItem {
             startRecord(url: outputURL)
         }
         if videoTrack == nil, audioTrack == nil {
-            state = .failed
+            condition.lock()
+            let shouldFail = state != .closed
+            if shouldFail {
+                state = .failed
+            }
+            condition.unlock()
         } else {
-            state = .opened
-            read()
+            condition.lock()
+            let shouldRead = state != .closed
+            if shouldRead {
+                state = .opened
+            }
+            condition.unlock()
+            if shouldRead {
+                read()
+            }
         }
     }
 
@@ -539,17 +553,29 @@ extension MEPlayerItem {
     }
 
     private func readThread() {
-        if state == .opened {
+        condition.lock()
+        if state == .closed {
+            condition.unlock()
+            return
+        }
+        let needsStartSeek = state == .opened
+        condition.unlock()
+        if needsStartSeek {
             if options.startPlayTime > 0 {
                 let timestamp = startTime + CMTime(seconds: options.startPlayTime)
                 let flags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
                 let seekStartTime = CACurrentMediaTime()
-                let result = avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags)
+                beginIO(timeout: options.networkReadTimeout)
+                _ = finishIO(avformat_seek_file(formatCtx, -1, Int64.min, timestamp.value, Int64.max, flags))
                 audioClock.time = timestamp
                 videoClock.time = timestamp
                 KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime)")
             }
-            state = .reading
+            condition.lock()
+            if state == .opened {
+                state = .reading
+            }
+            condition.unlock()
         }
         allPlayerItemTracks.forEach { $0.decode() }
         while [MESourceState.paused, .seeking, .reading].contains(state) {
@@ -591,7 +617,8 @@ extension MEPlayerItem {
                 let seekMax = increase < 0 ? timeStamp - increase - 2 : Int64.max
                 // can not seek to key frame
                 let seekStartTime = CACurrentMediaTime()
-                var result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
+                beginIO(timeout: options.networkReadTimeout)
+                var result = finishIO(avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags))
 //                var result = av_seek_frame(formatCtx, -1, timeStamp, seekFlags)
                 // When seeking before the beginning of the file, and seeking fails,
                 // try again without the backwards flag to make it seek to the
@@ -600,7 +627,8 @@ extension MEPlayerItem {
                     KSLog("seek to \(seekToTime) failed. seekFlags remove BACKWARD")
                     options.seekFlags &= ~AVSEEK_FLAG_BACKWARD
                     seekFlags &= ~AVSEEK_FLAG_BACKWARD
-                    result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
+                    beginIO(timeout: options.networkReadTimeout)
+                    result = finishIO(avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags))
                 }
                 KSLog("seek to \(seekToTime) spend Time: \(CACurrentMediaTime() - seekStartTime)")
                 condition.lock()
@@ -825,11 +853,11 @@ extension MEPlayerItem: MediaPlayback {
         if let completion {
             DispatchQueue.main.async { completion(false) }
         }
-        av_packet_free(&outputPacket)
-        stopRecord()
         // 故意循环引用。等结束了。才释放
         let closeOperation = BlockOperation {
             Thread.current.name = (self.operationQueue.name ?? "") + "_close"
+            self.stopRecord()
+            av_packet_free(&self.outputPacket)
             self.allPlayerItemTracks.forEach { $0.shutdown() }
             KSLog("清空formatCtx")
             // 自定义的协议才会av_class为空
@@ -849,17 +877,16 @@ extension MEPlayerItem: MediaPlayback {
         if let readOperation {
             readOperation.cancel()
             closeOperation.addDependency(readOperation)
-        } else if let openOperation {
+        }
+        if let openOperation {
             openOperation.cancel()
             closeOperation.addDependency(openOperation)
         }
         // Publish the owner before the operation can run and clear it.
         self.closeOperation = closeOperation
         operationQueue.addOperation(closeOperation)
-        if options.syncDecodeVideo || options.syncDecodeAudio {
-            DispatchQueue.global().async { [weak self] in
-                self?.allPlayerItemTracks.forEach { $0.shutdown() }
-            }
+        DispatchQueue.global().async { [weak self] in
+            self?.allPlayerItemTracks.forEach { $0.shutdown() }
         }
     }
 

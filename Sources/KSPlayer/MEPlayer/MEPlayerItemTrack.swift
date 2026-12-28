@@ -103,9 +103,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func shutdown() {
-        if state == .idle {
-            return
-        }
         state = .closed
         outputRenderQueue.shutdown()
     }
@@ -184,8 +181,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
 final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     private let operationQueue = OperationQueue()
-    private var decodeOperation: BlockOperation!
+    private var decodeOperation: BlockOperation?
     private let flushLock = NSLock()
+    private var isClosed = false
     private var flushGeneration: UInt64 = 0
     private var handledFlushGeneration: UInt64 = 0
     // 无缝播放使用的PacketQueue
@@ -203,7 +201,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                     packetQueue.shutdown()
                     packetQueue = loopPacketQueue
                     self.loopPacketQueue = nil
-                    if decodeOperation.isFinished {
+                    if decodeOperation?.isFinished == true {
                         decode()
                     }
                 }
@@ -227,24 +225,37 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     override func decode() {
+        flushLock.lock()
+        let closed = isClosed
+        flushLock.unlock()
+        guard !closed else { return }
         isEndOfFile = false
         guard operationQueue.operationCount == 0 else { return }
-        decodeOperation = BlockOperation { [weak self] in
+        let operation = BlockOperation { [weak self] in
             guard let self else { return }
             Thread.current.name = self.operationQueue.name
             Thread.current.stackSize = KSOptions.stackSize
             self.decodeThread()
         }
-        decodeOperation.queuePriority = .veryHigh
-        decodeOperation.qualityOfService = .userInteractive
-        operationQueue.addOperation(decodeOperation)
+        operation.queuePriority = .veryHigh
+        operation.qualityOfService = .userInteractive
+        decodeOperation = operation
+        operationQueue.addOperation(operation)
     }
 
     private func decodeThread() {
+        flushLock.lock()
+        let shouldExit = isClosed || decodeOperation?.isCancelled == true
+        flushLock.unlock()
+        if shouldExit {
+            decoderMap.values.forEach { $0.shutdown() }
+            decoderMap.removeAll()
+            return
+        }
         state = .decoding
         isEndOfFile = false
         decoderMap.values.forEach { $0.decode() }
-        outerLoop: while !decodeOperation.isCancelled {
+        outerLoop: while decodeOperation?.isCancelled == false {
             switch state {
             case .idle:
                 break outerLoop
@@ -280,21 +291,26 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     }
 
     override func seek(time: TimeInterval) {
+        flushLock.lock()
+        let closed = isClosed
+        flushLock.unlock()
+        guard !closed else { return }
         packetQueue.flush()
         flushLock.lock()
         flushGeneration &+= 1
         flushLock.unlock()
         super.seek(time: time)
         loopPacketQueue = nil
-        if decodeOperation.isFinished {
+        if decodeOperation?.isFinished == true {
             decode()
         }
     }
 
     override func shutdown() {
-        if state == .idle {
-            return
-        }
+        flushLock.lock()
+        isClosed = true
+        flushLock.unlock()
+        decodeOperation?.cancel()
         super.shutdown()
         packetQueue.shutdown()
     }

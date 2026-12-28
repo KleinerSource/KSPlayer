@@ -30,6 +30,22 @@ public protocol VideoOutput: FrameOutput {
     func readNextFrame()
 }
 
+private final class DisplayLinkProxy: NSObject {
+    weak var target: MetalPlayView?
+
+    init(target: MetalPlayView) {
+        self.target = target
+    }
+
+    @objc func step(_ link: CADisplayLink) {
+        guard let target else {
+            link.invalidate()
+            return
+        }
+        target.renderFrame()
+    }
+}
+
 public final class MetalPlayView: UIView, VideoOutput {
     public var displayLayer: AVSampleBufferDisplayLayer {
         displayView.displayLayer
@@ -48,9 +64,9 @@ public final class MetalPlayView: UIView, VideoOutput {
                 if KSOptions.preferredFrame {
                     let preferredFramesPerSecond = ceil(fps)
                     if #available(iOS 15.0, tvOS 15.0, macOS 14.0, *) {
-                        displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: preferredFramesPerSecond, maximum: 2 * preferredFramesPerSecond, __preferred: preferredFramesPerSecond)
+                        displayLink?.preferredFrameRateRange = CAFrameRateRange(minimum: preferredFramesPerSecond, maximum: 2 * preferredFramesPerSecond, __preferred: preferredFramesPerSecond)
                     } else {
-                        displayLink.preferredFramesPerSecond = Int(preferredFramesPerSecond) << 1
+                        displayLink?.preferredFramesPerSecond = Int(preferredFramesPerSecond) << 1
                     }
                 }
                 options.updateVideo(refreshRate: fps, isDovi: isDovi, formatDescription: formatDescription)
@@ -68,7 +84,8 @@ public final class MetalPlayView: UIView, VideoOutput {
     /// 用displayLink会导致锁屏无法draw，
     /// 用DispatchSourceTimer的话，在播放4k视频的时候repeat的时间会变长,
     /// 用MTKView的draw(in:)也是不行，会卡顿
-    private var displayLink: CADisplayLink!
+    private var displayLink: CADisplayLink?
+    private var isInvalidated = false
 //    private let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
     public var options: KSOptions
     public weak var renderSource: OutputRenderSourceDelegate?
@@ -101,18 +118,23 @@ public final class MetalPlayView: UIView, VideoOutput {
         }
         metalView.isHidden = true
         //        displayLink = CADisplayLink(block: renderFrame)
-        displayLink = CADisplayLink(target: self, selector: #selector(renderFrame))
+        let link = CADisplayLink(target: DisplayLinkProxy(target: self), selector: #selector(DisplayLinkProxy.step(_:)))
         // 一定要用common。不然在视频上面操作view的话，那就会卡顿了。
-        displayLink.add(to: .main, forMode: .common)
+        link.add(to: .main, forMode: .common)
+        displayLink = link
         pause()
     }
 
+    deinit {
+        invalidate()
+    }
+
     public func play() {
-        displayLink.isPaused = false
+        displayLink?.isPaused = false
     }
 
     public func pause() {
-        displayLink.isPaused = true
+        displayLink?.isPaused = true
     }
 
     @available(*, unavailable)
@@ -180,7 +202,10 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     public func invalidate() {
-        displayLink.invalidate()
+        guard !isInvalidated else { return }
+        isInvalidated = true
+        displayLink?.invalidate()
+        displayLink = nil
         subtitleTimer?.invalidate()
         subtitleTimer = nil
         clearSubtitles()
@@ -262,7 +287,7 @@ public final class MetalPlayView: UIView, VideoOutput {
 }
 
 extension MetalPlayView {
-    @objc private func renderFrame() {
+    fileprivate func renderFrame() {
         draw(force: false)
     }
 

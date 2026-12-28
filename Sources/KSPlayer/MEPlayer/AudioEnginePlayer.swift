@@ -110,6 +110,8 @@ public class AudioEnginePlayer: AudioOutput {
 //    private let distortion = AVAudioUnitDistortion()
 //    private let delay = AVAudioUnitDelay()
     private let timePitch = AVAudioUnitTimePitch()
+    private var registeredAudioUnit: AudioUnit?
+    private var renderNotifyRefCon: UnsafeMutableRawPointer?
     private var sampleSize = UInt32(MemoryLayout<Float>.size)
     private var currentRenderReadOffset = UInt32(0)
     private var outputLatency = TimeInterval(0)
@@ -157,6 +159,16 @@ public class AudioEnginePlayer: AudioOutput {
         #if !os(macOS)
         outputLatency = AVAudioSession.sharedInstance().outputLatency
         #endif
+    }
+
+    deinit {
+        if let audioUnit = registeredAudioUnit, let refCon = renderNotifyRefCon {
+            AudioUnitRemoveRenderNotify(audioUnit, Self.renderNotifyCallback, refCon)
+            registeredAudioUnit = nil
+            renderNotifyRefCon = nil
+        }
+        engine.stop()
+        engine.reset()
     }
 
     public func prepare(audioFormat: AVAudioFormat) {
@@ -233,16 +245,21 @@ public class AudioEnginePlayer: AudioOutput {
         #endif
     }
 
-    private func addRenderNotify(audioUnit: AudioUnit) {
-        AudioUnitAddRenderNotify(audioUnit, { refCon, ioActionFlags, inTimeStamp, _, _, _ in
-            let `self` = Unmanaged<AudioEnginePlayer>.fromOpaque(refCon).takeUnretainedValue()
-            autoreleasepool {
-                if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
-                    self.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
-                }
+    private static let renderNotifyCallback: AURenderCallback = { refCon, ioActionFlags, inTimeStamp, _, _, _ in
+        let player = Unmanaged<AudioEnginePlayer>.fromOpaque(refCon).takeUnretainedValue()
+        autoreleasepool {
+            if ioActionFlags.pointee.contains(.unitRenderAction_PostRender) {
+                player.audioPlayerDidRenderSample(sampleTimestamp: inTimeStamp.pointee)
             }
-            return noErr
-        }, Unmanaged.passUnretained(self).toOpaque())
+        }
+        return noErr
+    }
+
+    private func addRenderNotify(audioUnit: AudioUnit) {
+        let refCon = Unmanaged.passUnretained(self).toOpaque()
+        registeredAudioUnit = audioUnit
+        renderNotifyRefCon = refCon
+        AudioUnitAddRenderNotify(audioUnit, Self.renderNotifyCallback, refCon)
     }
 
 //    private func addRenderCallback(audioUnit: AudioUnit, streamDescription: UnsafePointer<AudioStreamBasicDescription>) {
