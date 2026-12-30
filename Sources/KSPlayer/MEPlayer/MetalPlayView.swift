@@ -30,6 +30,7 @@ public protocol VideoOutput: FrameOutput {
     func readNextFrame()
 }
 
+@MainActor
 private final class DisplayLinkProxy: NSObject {
     weak var target: MetalPlayView?
 
@@ -126,7 +127,19 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     deinit {
-        invalidate()
+        let link = displayLink
+        let timer = subtitleTimer
+        if link != nil || timer != nil {
+            if Thread.isMainThread {
+                link?.invalidate()
+                timer?.invalidate()
+            } else {
+                DispatchQueue.main.async {
+                    link?.invalidate()
+                    timer?.invalidate()
+                }
+            }
+        }
     }
 
     public func play() {

@@ -158,7 +158,9 @@ open class KSPlayerLayer: NSObject {
             guard let self else { return }
             if self.timer == nil {
                 self.timer = .scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
-                    self?.onTimerTick()
+                    MainActor.assumeIsolated {
+                        self?.onTimerTick()
+                    }
                 }
             }
             self.timer?.fireDate = Date.distantPast
@@ -183,6 +185,7 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
+    @MainActor
     private func onTimerTick() {
         guard player.isReadyToPlay else {
             return
